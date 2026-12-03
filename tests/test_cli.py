@@ -595,3 +595,35 @@ def test_failure_notices_give_the_three_newest_and_count_the_rest(monkeypatch, t
     err = capsys.readouterr().err
     assert [n for n in (100, 101, 102, 103, 104) if f"job {n} failed" in err] == [102, 103, 104]
     assert "and 2 more of your jobs failed in the last hour: dibs queue --all lists them" in err
+
+
+def test_a_command_whose_stderr_goes_to_dev_null_leaves_its_notices_for_the_next(monkeypatch, tmp_path, capsys):
+    # #313: agents waited with dibs wait N >/dev/null 2>&1 and polled dibs queue 2>/dev/null. Those commands took
+    # the session's notices, which dibs counts as told once: 4 of 41 pieces of advice reached an agent.
+    from dibs import cli
+    from dibs import client as dc
+
+    monkeypatch.setenv("DIBS_HOME", str(tmp_path / "home"))
+    pending = [{"time": time.time(), "kind": "advice", "message": "The last 5 runs of train.py took 30m, over twice"}]
+    looked = []
+
+    def call(self, op, **fields):  # a daemon that tells each notice once
+        if op == "notices":
+            looked.extend(fields.get("seen") or [])
+            told, pending[:] = list(pending), []
+            return {"ok": True, "notices": told}
+        if op == "seen":
+            looked.extend(fields.get("ids") or [])
+            return {"ok": True}
+        raise dc.DibsError("the daemon is busy", "busy")
+
+    monkeypatch.setattr(dc.Client, "call", call)
+    shown = sys.stderr
+    with open(os.devnull, "w") as null:
+        monkeypatch.setattr(sys, "stderr", null)
+        cli.main(["queue"])
+        cli.main(["logs", "5"])  # what it printed was read, so it looked at job 5
+    monkeypatch.setattr(sys, "stderr", shown)
+    assert looked == [5]
+    cli.main(["queue"])
+    assert "dibs: The last 5 runs of train.py took 30m" in capsys.readouterr().err
