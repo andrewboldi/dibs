@@ -92,6 +92,7 @@ SHORT_KEPT = 120.0  # seconds: when a shortage began is kept across a restart th
 GROW_SHARE = 0.25  # a job grows past its RAM reservation in steps of a quarter of it, at least 1G (#155)
 GROW_RETRY = 60.0  # seconds before dibs tries again to raise a limit it couldn't
 HOG_SHARE = 0.1  # share of the RAM: a program outside dibs holding this much is stopped when the machine is short (#135)
+HOG_FIRST_SHARE = 0.25  # share of the RAM: a program outside dibs holding this much is stopped before any job (#308)
 OUTSIDE_CPU_EVERY = 4.0  # seconds between samples of the CPU busy outside dibs jobs (#120)
 OUTSIDE_CPU_WINDOW = 15.0  # seconds the figure dibs top shows is averaged over
 LOAD_EVERY = 4.0  # seconds between samples of the machine's busy cores, for dibs top's load row (#122)
@@ -1791,10 +1792,11 @@ class Daemon:
                      event["command"], cores)  # fmt: skip
 
     def _relieve_shortage(self, now: float) -> None:
-        """While the machine stays short of memory, stop one program per stretch of shortage: the largest
-        program outside dibs that holds a tenth of the RAM or more (#135), otherwise the most recently
-        started job on borrowed RAM (#114). The kernel's OOM killer acts only after minutes of thrashing,
-        and then kills whatever is largest: a job, or the program an agent runs in its own terminal."""
+        """While the machine stays short of memory, stop one program per stretch of shortage: a program
+        outside dibs that holds a quarter of the RAM or more (#308), else a job dibs squeezed in (#114),
+        else the largest program outside dibs that holds a tenth of the RAM or more (#135). The kernel's
+        OOM killer acts only after minutes of thrashing, and then kills whatever is largest: a job, or
+        the program an agent runs in its own terminal."""
         if not self._shortage():
             if self._pressured_since is not None:
                 self.store.delete_meta(["short_since"])
@@ -1808,11 +1810,13 @@ class Daemon:
             return
         self._pressured_since = now
         self.store.set_meta("short_since", repr(now))
-        # Short of swap, the job that spilled the most into it goes first (#257); then RAM dibs lent a job
-        # to grow into (#182), then RAM a job started on (#114), and only then is a program outside dibs
-        # stopped (#135): dibs squeezes jobs in, so they go first (#253).
+        # A program outside dibs that holds a quarter of the RAM goes first: while it grows, stopping jobs
+        # frees RAM it takes at once (#308). Then, short of swap, the job that spilled the most into it
+        # (#257); then RAM dibs lent a job to grow into (#182), then RAM a job started on (#114), and only
+        # then a smaller program outside dibs (#135): dibs squeezes jobs in, so they go before it (#253).
         self._relief_note = "nothing to stop"
-        if not self._give_back_swap(now) and not self._give_back_growth(now) and not self._give_back_borrowed(now):
+        if (not self._stop_outside_program(now, HOG_FIRST_SHARE) and not self._give_back_swap(now)
+                and not self._give_back_growth(now) and not self._give_back_borrowed(now)):  # fmt: skip
             self._stop_ram_hog(now)
         self._log_shortage(now)
 
@@ -1862,13 +1866,18 @@ class Daemon:
         return True
 
     def _stop_ram_hog(self, now: float) -> bool:
-        """Stop the largest program outside dibs that holds a tenth of the RAM or more, with a note in its
+        """Stop the largest program outside dibs that holds a tenth of the RAM or more (#135). Whether one
+        was stopped."""
+        return self._stop_outside_program(now, HOG_SHARE)
+
+    def _stop_outside_program(self, now: float, share: float) -> bool:
+        """Stop the largest program outside dibs that holds `share` of the RAM or more, with a note in its
         output on why and on running it as a job instead (#135). Whether one was stopped."""
         if self.config.guard == "off":
             return False
         info = self._meminfo()
         total, used = info if info is not None else (self.capacity.mem, self.capacity.mem)
-        minimum = int(total * HOG_SHARE)
+        minimum = int(total * share)
         running = self.store.jobs([State.RUNNING])
         shims = {j.shim_pid: j.id for j in running if j.shim_pid}
         units = {j.unit: j.id for j in running if j.unit}

@@ -7,6 +7,7 @@ import time
 
 import pytest
 from conftest import FAKE_GPU, FakeBackend, capacity, run_until
+from test_daemon import job, submit
 
 from dibs import guard, launcher, procs
 from dibs.gpu import GpuProcess
@@ -616,6 +617,42 @@ def test_when_memory_runs_short_the_guard_stops_the_largest_program_outside_dibs
     assert f"dibs run --cpus N --mem 10G --time ESTIMATE -- {PY} -c" in out
     assert [(e["kind"], e["pid"], e["ram"]) for e in d.store.events(0)] == [("stop", big.pid, 9 * GiB)]
     assert "(9G of RAM while memory ran short)" in render_queue(d.snapshot(), color=False)
+
+
+def _borrower(d, tmp_path):
+    """A running job that started on RAM other jobs reserved: in a shortage, dibs stops it before a
+    program outside dibs that holds under a quarter of the RAM (#253)."""
+    job_id = submit(d, tmp_path, SLEEPER, mem=2 * GiB)
+    run_until(d, lambda: job(d, job_id).state == State.RUNNING)
+    j = job(d, job_id)
+    j.borrowed_ram = True
+    d.store.update_job(j)
+    return job_id
+
+
+def test_a_program_outside_dibs_holding_a_quarter_of_the_ram_is_stopped_before_any_job(short_world, spawned, tmp_path):
+    # Issue #308: a program an agent ran outside dibs filled the RAM and the swap in a minute and grew to
+    # 21G of 30.6G. Every job had started on RAM other jobs reserved, so dibs stopped four of them first,
+    # each freeing a few G that the program took at once; the kernel and systemd-oomd killed the rest.
+    d, state, run, place = short_world()
+    borrower = _borrower(d, tmp_path)
+    big = spawned(SLEEPER, env=CLEAN_ENV)
+    place(big.pid)
+    state["programs"] = [(big.pid, 5 * GiB)]  # over a quarter of the 16G
+    run(18)
+    assert big.wait(timeout=5) == -9
+    assert job(d, borrower).stop_requested is None
+
+
+def test_a_program_outside_dibs_under_a_quarter_of_the_ram_waits_behind_the_jobs(short_world, spawned, tmp_path):
+    d, state, run, place = short_world()
+    borrower = _borrower(d, tmp_path)
+    program = spawned(SLEEPER, env=CLEAN_ENV)
+    place(program.pid)
+    state["programs"] = [(program.pid, 3 * GiB)]  # a tenth of the 16G or more, under a quarter
+    run(18)
+    assert job(d, borrower).stop_reason == "stopped to give back borrowed RAM: the machine was short of memory"
+    assert procs.alive(program.pid)
 
 
 @pytest.mark.parametrize(
