@@ -663,7 +663,13 @@ def _tell(paths, seen: list[int] | None = None, failures: bool = True, at_submit
     """Tell this session what the guard stopped of its since it was last told: the note in a stopped
     program's own output can be lost, in a pipe through grep or a log nobody reads (#135). And its jobs
     that failed in the last hour, at each command until one looks at them (seen) (#176). failures=False
-    for JSON output, which a program reads."""
+    for JSON output, which a program reads. A command whose stderr goes to /dev/null is told nothing: what
+    it would be told waits for one whose stderr someone may read (#313)."""
+    if _discarded(sys.stderr):
+        if seen:
+            with contextlib.suppress(dc.DibsError, OSError):
+                dc.Client(paths).call("seen", session=dc.current_session()[0], ids=seen)
+        return
     try:
         try:
             cwd = os.getcwd()  # a job's notices go to commands from its own folder (#221)
