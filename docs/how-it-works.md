@@ -53,7 +53,7 @@ that always picks 10 gains nothing after its first job. What a session owes laps
 | Integrated GPU | `--igpu` jobs, `igpu_jobs` at a time (1 by default; 0 hands it out to none), get their OpenGL (EGL, GLX) and Vulkan pointed at it; its memory is shmem in the job's scope, so `--mem` holds it. Every 10 s dibs reads how busy each job keeps it, from its processes' DRM fdinfo; a job seen keeping it 5% busy or more holds a seat whether or not it asked, and its session is told once (#274, #276). It counts how many jobs use it, not how hard: one heavy render can still make the screen it draws stutter | an Intel GPU, through Mesa |
 | Which GPUs | `CUDA_VISIBLE_DEVICES` (NVIDIA) or `ROCR_VISIBLE_DEVICES` (AMD) shows a job only its GPUs, and none to a job without `--vram` | |
 | GPU use outside dibs | the guard stops it within about a second, after writing into its output how to queue it | daemon running |
-| RAM use outside dibs | when the machine runs short of memory, the guard stops the largest program outside dibs that holds a tenth of the RAM or more, after writing into its output why and how to run it as a job | daemon running |
+| RAM use outside dibs | when the machine runs short of memory, the guard stops the largest program outside dibs that holds a tenth of the RAM or more, before any job if it holds a quarter (#308), after writing into its output why and how to run it as a job | daemon running |
 | Time | never enforced: the estimate only orders the queue | |
 
 `dibs info` shows what's enforced on your machine.
@@ -85,11 +85,12 @@ that is available and swap is nearly full (under 2G free) or memory pressure (PS
 10%, or when pressure stays above 40% with less than a fifth of the RAM available; with room in swap
 and no pressure, the kernel first moves idle programs' memory there. Pressure from a job waiting on
 memory at its own limit is that job's: it doesn't count. After 10 seconds short, dibs stops one thing
-itself rather than wait for the kernel's OOM killer, which acts only after minutes of thrashing: with
-swap nearly full, the job that spilled the most into it past its limit; else a job that grew into RAM
-other jobs reserved, else the newest borrower, else the largest
-program outside dibs if one holds a tenth of the RAM or more (see the guard below); one per stretch
-of shortage. If the kernel gets there first, it kills a borrower rather than anything else. A
+itself rather than wait for the kernel's OOM killer, which acts only after minutes of thrashing: a
+program outside dibs that holds a quarter of the RAM or more, since while it grows, stopping jobs only
+frees RAM it takes at once (#308); else, with swap nearly full, the job that spilled the most into it
+past its limit; else a job that grew into RAM other jobs reserved, else the newest borrower, else the
+largest program outside dibs if one holds a tenth of the RAM or more (see the guard below); one per
+stretch of shortage. If the kernel gets there first, it kills a borrower rather than anything else. A
 borrower submitted with `--retry` runs again within RAM nobody reserved, outside its retry limit,
 since starting it there was dibs's choice; any other fails with a note to resubmit.
 Pressure with RAM to spare stops nothing: it comes from one job stalling inside itself, at its own
@@ -115,7 +116,8 @@ terminal's scope. `guard_desktop = false` polices desktop programs too. On AMD m
 offenders; `guard = "off"` turns it off.
 
 The guard also watches RAM, but only while the machine is short of it (the test above). Then it
-stops the largest program outside dibs that holds a tenth of the RAM or more, writing into its
+stops the largest program outside dibs that holds a tenth of the RAM or more (one that holds a
+quarter goes before any job, #308), writing into its
 output what it held, why it was stopped and the `dibs run --mem` command that keeps it from
 happening again. Left running, such a program stalls everything for minutes until the kernel's
 OOM killer kills whatever is largest, a job or the program itself, and systemd may then stop the
