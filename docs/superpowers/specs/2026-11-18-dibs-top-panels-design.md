@@ -6,9 +6,10 @@ panel: rounded panels with their titles in the borders, like btop.
 
 ## What it shows
 
-- **dibs**: a meter each for CPU, RAM and each GPU. Jobs' reservations are drawn in their colours,
-  what programs outside dibs use in grey (#120), then what's free. The figures sit beside each
-  meter. A load row is a sparkline of the machine's busy cores over the last 10 minutes, the newest
+- **dibs**: a meter each for CPU, RAM, swap and each GPU. Jobs' reservations are drawn in their
+  colours on the CPU and GPU meters, and what jobs hold on the RAM and swap meters (#309); then what
+  programs outside dibs use in grey (#120), then what's free. The figures sit beside each meter, and
+  the RAM meter's add what the jobs reserved. A load row is a sparkline of the machine's busy cores over the last 10 minutes, the newest
   on the right. The clock is in the top border; the GPU name and the guard mode are in the bottom
   border.
 - **A panel per agent** (#167). The title is the agent's own session name where its CLI records
@@ -72,3 +73,32 @@ them all, as in htop, instead of lists cut to "N more".
   - Key reads keep an escape sequence cut off between two reads, and the terminal's modes are put
     back on every exit.
 - **Output that isn't a terminal** (a pipe or a file) gets every panel at once.
+
+## RAM in use and a swap meter (#309)
+
+The RAM meter drew jobs' reservations, which add up past the machine's RAM once dibs lends RAM jobs
+reserved but aren't using (#86, #148): it read 32G/30.6G, its bar full, while the jobs held 16G and
+about 10G was free, and the maintainer couldn't tell what it meant. The maintainer approved this
+from a mockup:
+
+    mem   ▕█▌▌▌█▌▌▌█▌▌▌▌█▒▒▒▒▒▒▒▒░░░░░░░░░░░░░░░░░░▏  10.9G/30.6G   5.6G used outside, 31.2G reserved
+    swap  ▕▌▌▌▌█▒▒▒▒▒▒▒▒▒▒░░░░░░░░░░░░░░░░░░░░░░░░░▏  2.7G/24G   6.3G used outside
+
+- The RAM meter draws what each running job holds now (its own memory, as dibs reads it from the
+  job's scope, plus programs it started that left the scope; its reservation while dibs can't see
+  it), then RAM used outside dibs, then free. Its text adds what the jobs reserved.
+- A swap meter under it, which the maintainer asked for: each job's swap, then swap used outside
+  dibs, then free. No swap meter on a machine without swap.
+- Both are drawn to scale: a job's cells end where the running total does. With a cell at least
+  for each job, as the reservation meters keep, 11 jobs with a few hundred M of swap each filled a
+  quarter of a 40-cell bar while they held a ninth of the swap.
+- The CPU and GPU meters keep drawing reservations, which can't add up past the total: each job
+  gets its own cores, and a job's VRAM request must fit.
+- The meters' width budgets the reserved figure, so nothing jitters. At the width the maintainer
+  uses, about 127 columns, the meters keep their 60 cells; in 80 columns they narrow to 13.
+
+Approaches: the bar could have kept reservations, scaled to the larger of them and the RAM with a
+mark at the RAM's edge, or kept them and only labelled the figure. Either still shows a full or
+overfull bar while half the RAM is free; the maintainer picked drawing what jobs hold. The figures
+won't match htop's: "used outside" is the most used over the last 30 seconds, and htop counts
+memory a little differently.

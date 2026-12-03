@@ -533,19 +533,29 @@ def _panel(width: int, rows: list[_Line], *, title, note=(), foot=(), foot_note=
     return out
 
 
-def _bar(width: int, total: float, shares: list[tuple[float, str]], outside: float = 0) -> list[tuple[str, str | None]]:
-    """Jobs' reservations in their colours, then what programs outside dibs use in grey, in what the
-    jobs left (#120), then what's free."""
-    pieces, filled = [], 0
+def _bar(width: int, total: float, shares: list[tuple[float, str]], outside: float = 0,
+         to_scale: bool = False) -> list[tuple[str, str | None]]:  # fmt: skip
+    """Jobs' shares in their colours, then what programs outside dibs use in grey, in what the jobs left
+    (#120), then what's free. Each reservation gets a cell at least, so every job shows. Drawn to scale,
+    as for what jobs hold (#309), a job's cells end where the running total does, so the bar's length
+    stays true and a job holding a sliver may get no cell of its own."""
+    pieces, filled, held = [], 0, 0.0
     for amount, sgr in shares:
-        cells = round(amount / total * width) if total else 0
-        cells = min(max(cells, 1 if amount > 0 else 0), width - filled)
-        if cells:
+        if to_scale:
+            held += amount
+            cells = min(width, round(held / total * width)) - filled if total else 0
+        else:
+            cells = round(amount / total * width) if total else 0
+            cells = min(max(cells, 1 if amount > 0 else 0), width - filled)
+        if cells > 0:
             pieces.append(("█" * cells, sgr))
             filled += cells
     for i in range(len(pieces) - 1):  # a half-cell gap between neighbouring jobs' segments (#118)
         pieces[i] = (pieces[i][0][:-1] + "▌", pieces[i][1])
-    grey = min(width - filled, max(1, round(outside / total * width))) if total and outside > 0 else 0
+    if to_scale:
+        grey = max(0, min(width, round((held + outside) / total * width)) - filled) if total and outside > 0 else 0
+    else:
+        grey = min(width - filled, max(1, round(outside / total * width))) if total and outside > 0 else 0
     if grey:
         pieces.append(("▒" * grey, _OUTSIDE_SGR))
         filled += grey
@@ -665,8 +675,15 @@ def _running_row(job: dict, now: float, several: bool, name_w: int = _NAME_W) ->
     return line
 
 
+def _reserved(job: dict) -> int:
+    """The RAM a running job reserved, or the higher limit it grew to (#155)."""
+    return max(job["request"]["mem"], job.get("ram_limit") or 0)
+
+
 def _machine(snapshot: dict, width: int) -> list[_Line]:
-    """The machine panel: a meter for CPU, RAM and each GPU, and the load over the last minutes."""
+    """The machine panel: a meter for CPU, RAM, swap and each GPU, and the load over the last minutes.
+    The CPU and GPU meters draw what jobs reserved; the RAM and swap meters what they hold (#309), since
+    dibs lends RAM jobs reserved but aren't using and the reservations can add up past the RAM."""
     now, cap, guard = snapshot["now"], snapshot["capacity"], snapshot.get("guard", {})
     running = [j for j in snapshot["jobs"] if j["state"] == "running"]
     outside = snapshot.get("outside")  # what programs outside dibs use (#120); an older daemon sends none
@@ -676,9 +693,15 @@ def _machine(snapshot: dict, width: int) -> list[_Line]:
     rows = [
         ("cpu", len(cap["cpus"]), [(j["request"]["cpus"], _job_color(j["id"])) for j in running],
          lambda n: str(round(n)), cpus_away, "busy outside"),
-        ("mem", cap["mem"], [(max(j["request"]["mem"], j.get("ram_limit") or 0), _job_color(j["id"])) for j in running], format_size,
+        ("mem", cap["mem"], [(j.get("mem_in_use", _reserved(j)), _job_color(j["id"])) for j in running], format_size,
          mem_away if mem_away >= cap["mem"] / 100 else 0, "used outside"),
     ]  # fmt: skip
+    swap = snapshot.get("swap") or {}  # an older daemon, or a machine without swap, sends none (#309)
+    if (swap.get("total") or 0) > 0:
+        swap_away = swap.get("outside") or 0
+        rows.append(("swap", swap["total"], [(j.get("swap_in_use") or 0, _job_color(j["id"])) for j in running],
+                     format_size, swap_away if swap_away >= swap["total"] / 100 else 0, "used outside"))  # fmt: skip
+    reserved = sum(_reserved(j) for j in running)  # can pass the RAM: dibs lends what jobs don't use (#86)
     for g in cap["gpus"]:
         shares = [(j["request"]["vram"], _job_color(j["id"])) for j in running if g["index"] in j.get("gpu_ids", [])]
         rows.append((f"gpu {g['index']}" if len(cap["gpus"]) > 1 else "gpu", g["vram"], shares, format_size,
@@ -695,15 +718,19 @@ def _machine(snapshot: dict, width: int) -> list[_Line]:
         rows.append((name, limit, [(min(temp, limit), hot)], lambda n: f"{round(n)}°C", 0, ""))
     # The figures' room depends on the totals alone, so the meters keep one width as top redraws.
     room = max(len(f"{fmt(t)}/{fmt(t)}") + (len(f"   {fmt(t)} {verb}") if outside is not None else 0)
-               for _, t, _, fmt, _, verb in rows) + 4  # fmt: skip
+               + (len("   99.9G reserved") if name == "mem" else 0)
+               for name, t, _, fmt, _, verb in rows) + 4  # fmt: skip
     meter = max(10, min(_METER_MAX, width - 4 - 6 - 2 - 2 - room))
     lines = []
     for name, total, shares, fmt, used_away, verb in rows:
         used = sum(a for a, _ in shares)
-        line = _Line((f"{name:<6}", None), ("▕", _BORDER), *_bar(meter, total, shares, used_away), ("▏", _BORDER),
-                     (f"  {fmt(used)}/{fmt(total)}", None))  # fmt: skip
-        if used_away:
-            line.add(f"   {fmt(used_away)} {verb}", "2")
+        bar = _bar(meter, total, shares, used_away, to_scale=name in ("mem", "swap"))
+        line = _Line((f"{name:<6}", None), ("▕", _BORDER), *bar, ("▏", _BORDER), (f"  {fmt(used)}/{fmt(total)}", None))
+        notes = [f"{fmt(used_away)} {verb}"] if used_away else []
+        if name == "mem" and reserved:
+            notes.append(f"{format_size(reserved)} reserved")
+        if notes:
+            line.add("   " + ", ".join(notes), "2")
         if name == "cpu" and (speed := snapshot.get("cpu_cap")):  # every CPU job runs slower (#179)
             line.add(f"   capped at {speed['capped_mhz'] / 1000:.1f} GHz of {speed['max_mhz'] / 1000:.1f}", _WARN_SGR)
         if name == "cpu°C" and (heat.get("slowed") or 0) >= 0.01:  # #278

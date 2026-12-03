@@ -301,6 +301,7 @@ class Daemon:
         disk_free: Callable[[str], int | None] = lambda path: None,
         written: Callable[[str], int | None] = lambda cgroup: None,
         swap_free: Callable[[], int | None] = lambda: None,
+        swapinfo: Callable[[], tuple[int, int] | None] = lambda: None,
         igpu: tuple[str, tuple[str, ...]] | None = None,
         cpu_heat: Callable[[], tuple[float, float | None] | None] = lambda: None,
         throttled: Callable[[], int | None] = lambda: None,
@@ -372,6 +373,7 @@ class Daemon:
         self.disk_free = disk_free
         self.written = written
         self.swap_free = swap_free  # None unless given: only the real daemon reads the real swap (#253)
+        self.swapinfo = swapinfo  # the swap's (total, in use), for dibs top's swap meter (#309)
         self.igpu = igpu  # the integrated GPU (PCI address, device nodes), if any: only the real daemon's (#274)
         self._igpu_seen: dict[str, tuple[float, dict[str, int]]] = {}  # DRM client -> (when, engine ns) at the last look
         self._igpu_busy: dict[int, float] = {}  # job id -> % of the integrated GPU it kept busy since the last look
@@ -798,6 +800,7 @@ class Daemon:
             # What holds the RAM in use outside dibs, and files in a RAM-backed /tmp (#164).
             "disk": self._disk_line,
             "outside_holders": self._ram_holders(now)[0],
+            "swap": self._swap_shown(),
             "tmp_files": self._ram_holders(now)[1],
         }
 
@@ -2684,7 +2687,20 @@ class Daemon:
             own = self._job_cpu_seconds(job)  # for CPU use on dibs show's peak line (#175)
             if own is not None:
                 view["cpu_seconds"] = own
+            # What it holds now, for dibs top's meters (#309): RAM as _outside_mem takes it off what's in
+            # use (at its reservation while dibs can't see it), and swap.
+            view["mem_in_use"] = self._held.get(job.id, job.request.mem) + self._escaped.get(job.id, 0)
+            view["swap_in_use"] = self._swap.get(job.id, 0)
         return view
+
+    def _swap_shown(self) -> dict | None:
+        """The machine's swap for dibs top's swap meter (#309): its size, and what programs outside dibs
+        hold in it, being what's in use less what the running jobs' scopes hold. None without swap."""
+        info = self.swapinfo()
+        if info is None or info[0] <= 0:
+            return None
+        total, used = info
+        return {"total": total, "outside": max(0, used - sum(self._swap.values()))}
 
     def _asleep(self, job: Job) -> float:
         """How long the machine has slept since a running job started (#76); 0 for jobs started
@@ -2735,7 +2751,7 @@ def run_daemon(env: Mapping[str, str] = os.environ) -> int:
     daemon = Daemon(paths, config, capacity, backend, use_systemd=use_systemd, programs=procs.big_programs,
                     set_mem_limit=launcher.set_memory_max if use_systemd else None,
                     panes=lambda: procs.pane_cpu(PANE_SCOPES), disk_free=procs.disk_free, written=procs.written_bytes,
-                    swap_free=procs.swap_free, igpu=igpu, cpu_heat=procs.cpu_temp, throttled=procs.heat_throttled_ms,
+                    swap_free=procs.swap_free, swapinfo=procs.swapinfo, igpu=igpu, cpu_heat=procs.cpu_temp, throttled=procs.heat_throttled_ms,
                     suspend=suspend)  # fmt: skip
     daemon.recover()
     if suspend is not None:
