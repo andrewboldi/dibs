@@ -101,3 +101,19 @@ def test_the_meters_keep_one_width_and_the_ram_text_stays_whole(snapshot, width)
         widths |= {line.index("▏") - line.index("▕") for line in bars.values()}
         assert bars["mem"].rstrip(" │").endswith("reserved"), (width, bars["mem"])
     assert len(widths) == 1, (width, widths)
+
+
+def test_jobs_holding_more_than_the_ram_fill_the_bar_and_no_more(snapshot):
+    # A job dibs can't see counts at its reservation, and programs that left a job's scope count as its
+    # own RAM, so the jobs' figure can pass the total: the bar ends at the meter's edge, nothing free.
+    bars = meters(lines_of(_machine(snapshot, [(16 * GiB, 16 * GiB, 0)] * 3, outside=GiB)))
+    held, grey, free, width = _cells(bars["mem"])
+    assert width == _cells(bars["cpu"])[3] and (held, grey, free) == (width, 0, 0), bars["mem"]
+
+
+def test_swap_used_outside_dibs_shows_from_a_hundredth_of_the_swap(snapshot):
+    jobs = [(2 * GiB, GiB, GiB)]
+    tiny = meters(lines_of(_machine(snapshot, jobs, swap={"total": 24 * GiB, "outside": 200 * MiB})))["swap"]
+    assert "outside" not in tiny and "▒" not in tiny, tiny
+    some = meters(lines_of(_machine(snapshot, jobs, swap={"total": 24 * GiB, "outside": GiB})))["swap"]
+    assert "1G used outside" in some and "▒" in some, some
