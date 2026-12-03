@@ -52,6 +52,42 @@ def test_a_failure_its_own_folder_is_still_at_work_on_doesnt_go_to_siblings(make
     assert _failed(d.notices("s1", ended + 1900, cwd=str(sibling))) == []
 
 
+def test_a_failure_told_at_its_folders_next_submit_doesnt_go_to_siblings(make_daemon, tmp_path):
+    # A submit is told its session's failures (#176), so it counts as the folder picking one up.
+    now = [time.time()]
+    d = make_daemon(clock=lambda: now[0])
+    mine, sibling = _tree(tmp_path, "a"), _tree(tmp_path, "b")
+    failing = submit(d, mine, FAIL, session="s1")
+    run_until(d, lambda: finished(d, failing))
+    ended = d.store.get_job(failing).ended
+    assert len(_failed(d.notices("s1", ended + 600, cwd=str(mine), at_submit=True))) == 1
+    assert _failed(d.notices("s1", ended + 1900, cwd=str(sibling))) == []
+
+
+def test_advice_its_folder_only_submits_after_goes_to_the_session_after_half_an_hour(make_daemon, tmp_path):
+    # Issue #306: dibs submit asks for its notices from the job's folder just after the advice is
+    # recorded, and a submit is never told advice (#169). With nothing else run from there, as from a
+    # script's fresh checkout or a subagent's worktree after it ends, the advice reached no one.
+    now = [time.time()]
+    d = make_daemon(clock=lambda: now[0])
+    mine, sibling = _tree(tmp_path, "a"), _tree(tmp_path, "b")
+    script = _script(mine)
+    _runs(d, mine, script, 5, ran=60.0)  # 5 runs that took a tenth of their estimates
+    new = submit(d, mine, [PY, str(script), "9"], session="s1", time_=600.0)
+    advised = now[0]
+
+    def advice(cwd, at, at_submit=False):
+        notices = d.notices("s1", at, cwd=str(cwd), at_submit=at_submit)["notices"]
+        return [n for n in notices if n["kind"] == "advice"]
+
+    assert advice(mine, advised + 1, at_submit=True) == []  # dibs submit's own call, just after the advice
+    assert advice(mine, advised + 300, at_submit=True) == []  # a loop's next submit from the same folder
+    assert advice(sibling, advised + 1700) == []  # its folder may yet pick it up
+    assert len(advice(sibling, advised + 1900)) == 1
+    assert advice(sibling, advised + 2000) == [] and advice(mine, advised + 2000) == []  # told once
+    run_until(d, lambda: finished(d, new))
+
+
 def test_request_advice_goes_once_to_its_own_working_tree(make_daemon, tmp_path):
     # Told once, advice went to whichever subagent ran the session's next dibs command (#169, #221).
     d = make_daemon()

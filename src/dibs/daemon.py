@@ -1559,7 +1559,7 @@ class Daemon:
         """Tell a job's session, once, when the job holds more than twice the RAM it asked for (#251).
         Growing (#155, #182, #228, #249) spared it the kill, whose reason said what --mem to ask, and its
         next run may find no room to grow. As request advice: once, at a command from the job's own
-        folder (#221), at most once an hour per script."""
+        folder (#221) or, half an hour on, from any (#306), at most once an hour per script."""
         for job in self.store.jobs([State.RUNNING]):
             held = self._held.get(job.id)
             if held is None or job.grew_told or held <= GROWN_TELL * job.request.mem:
@@ -1623,7 +1623,7 @@ class Daemon:
             advice = [e for e in self.store.events(max(advised, now - TOLD_WINDOW))
                       if e["kind"] == "advice" and e.get("session") == session and e["time"] > advised
                       and self.store.get_meta(f"told_advice_event:{e['event_id']}") is None
-                      and self._here(e.get("job"), e["time"], session, place, now)]  # fmt: skip
+                      and self._here(e.get("job"), e["time"], session, place, now, advice=True)]  # fmt: skip
             for e in advice:
                 if place is None:
                     self.store.set_meta(key, repr(e["time"]))
@@ -1652,15 +1652,20 @@ class Daemon:
             self._places[path] = place
         return self._places[path]
 
-    def _here(self, job_id: int | None, since: float, session: str, place: str | None, now: float) -> bool:
+    def _here(self, job_id: int | None, since: float, session: str, place: str | None, now: float,
+              advice: bool = False) -> bool:  # fmt: skip
         """Whether a notice about this job goes to a command from `place`: from the job's own folder or
         working tree, or from any once nothing has run there in the PLACE_WAIT since `since`, as when the
-        subagent that submitted it has ended (#221)."""
+        subagent that submitted it has ended (#221). For advice, submits there don't count: a submit isn't
+        told advice (#169), and the job's own submit asks for its notices just after its advice is recorded
+        (#306). Any other command from there would have been told it, so advice untold after PLACE_WAIT goes
+        to any command."""
         job = self.store.get_job(int(job_id)) if place is not None and job_id is not None else None
         if job is None:
             return True
         own = self._place(job.cwd)
-        return own == place or (now - since >= PLACE_WAIT and self._place_seen.get((session, own), -math.inf) < since)
+        quiet = advice or self._place_seen.get((session, own), -math.inf) < since
+        return own == place or (now - since >= PLACE_WAIT and quiet)
 
     def _advise(self, job: Job, view: dict, now: float) -> None:
         """Tell the session, at its next dibs command other than a submit, when this job's request doesn't
