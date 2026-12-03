@@ -29,8 +29,10 @@ whose place is "now" starts now, so gaps get filled without delaying anyone. A j
 estimate is assumed to need another 10% of it (at least a minute), and nothing is ever stopped for
 running long: the estimate only orders the queue. `dibs top` draws it live, in a panel per agent:
 its running jobs, then its waiting jobs' bars on a timeline that every panel shares. Its meters
-show, for CPU, RAM and each GPU, what jobs reserved (in their colours), what programs outside dibs
-use (grey) and what's free, and its load row the machine's busy cores over the last 10 minutes. RAM in use outside dibs is never handed out; CPU busy outside dibs is
+show, for CPU and each GPU, what jobs reserved (in their colours), what programs outside dibs use
+(grey) and what's free; for RAM and swap, what each job holds now, so that RAM dibs lent out (below)
+doesn't fill the bar, with what the jobs reserved beside the RAM meter (#309). Its load row shows the
+machine's busy cores over the last 10 minutes. RAM in use outside dibs is never handed out; CPU busy outside dibs is
 only shown, since dibs still starts a job on cores another program keeps busy: the job's threads
 then come first on them (#152).
 

@@ -87,7 +87,7 @@ def border(lines, title):
 
 
 def meters(lines):
-    return {line[2:7].strip(): line for line in lines if line.startswith(("│ cpu", "│ mem", "│ gpu"))}
+    return {line[2:7].strip(): line for line in lines if line.startswith(("│ cpu", "│ mem", "│ swap", "│ gpu"))}
 
 
 def test_render_top_shows_everything(snapshot):
