@@ -138,6 +138,47 @@ def test_no_job_is_stopped_while_the_disk_has_a_gigabyte_free(make_daemon, tmp_p
     run_until(d, lambda: finished(d, j))
 
 
+def _ticks(d, start, end, free_at, written_at):
+    """The disk watch at each second from start to end, as the daemon's tick runs it; free_at(t) is the
+    disk's free space then, written_at(t) what the job has written. Returns the seconds it read what
+    the jobs wrote, that is, the seconds it took a full look."""
+    looked = []
+    for t in range(start, end + 1):
+        d.disk_free = lambda path, t=t: free_at(t)
+        d._job_written = lambda j, t=t: (looked.append(t), written_at(t))[1]
+        d._watch_disk(float(t))
+    return sorted(set(looked))
+
+
+def test_a_job_filling_the_disk_between_two_looks_is_stopped_before_it_is_full(make_daemon, tmp_path):
+    # Issue #315: on 12-03 the look before a stop saw 5.6G free. The job then wrote about 200 MB/s, and
+    # the next look, 30 s later, found 396M free: two seconds more and the disk would have been full.
+    d = make_daemon()
+    j = submit(d, tmp_path, SLEEP, name="bench")
+    start = int(5.6 * GiB)
+    _feed(d, [(900.0, 7 * GiB, {j: 0}), (960.0, start, {j: 7 * GiB - start})])
+    free = lambda t: max(0, start - 200 * MiB * max(0, t - 970))  # writing from 970 on
+    looked = _ticks(d, 961, 1000, free, lambda t: 7 * GiB - free(t))
+    assert looked[:1] == [990], looked  # no full look while the disk held steady or had room till the next
+    stopped = job(d, j)
+    assert stopped.stop_requested is not None, looked
+    assert free(int(stopped.stop_requested)) >= int(0.75 * GiB), (stopped.stop_requested, stopped.stop_reason)
+    run_until(d, lambda: finished(d, j))
+
+
+def test_a_job_writing_so_fast_the_disk_would_fill_before_the_next_look_is_stopped(make_daemon, tmp_path):
+    # At 2G a second, a disk with 3G free is full before the next second's look, gigabyte floor or not.
+    d = make_daemon()
+    j = submit(d, tmp_path, SLEEP, name="bench")
+    _feed(d, [(900.0, 7 * GiB, {j: 0}), (960.0, 5 * GiB, {j: 2 * GiB})])
+    free = lambda t: max(0, 5 * GiB - 2 * GiB * max(0, t - 970))
+    _ticks(d, 961, 975, free, lambda t: 7 * GiB - free(t))
+    stopped = job(d, j)
+    assert stopped.stop_requested == 971.0, (stopped.stop_requested, stopped.stop_reason)
+    assert "it wrote 4G" in stopped.stop_reason and stopped.stop_reason.endswith("the disk had 3G free")
+    run_until(d, lambda: finished(d, j))
+
+
 def test_what_a_job_wrote_more_than_ten_minutes_ago_doesnt_stop_it(make_daemon, tmp_path):
     d = make_daemon()
     j = submit(d, tmp_path, SLEEP)

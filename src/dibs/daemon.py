@@ -84,6 +84,7 @@ DISK_DROP = GiB // 2  # bytes: a smaller drop than this isn't explained
 DISK_TELL_EVERY = 3600.0  # seconds: the session that used the drop is told at most this often
 DISK_STOP_FREE = GiB  # bytes: under this much free, the job that wrote most of the drop is stopped (#224)
 DISK_STOP_WINDOW = 600.0  # seconds: the drop, and what each job wrote, that a stop looks at
+DISK_STOP_AHEAD = 3.0  # seconds: a disk that would be full this soon, at the rate it fell lately, stops its writer too (#315)
 PRESSURE_LIMIT = 10.0  # percent (PSI some avg10): above it, no job starts on borrowed RAM
 EVICT_PRESSURE = procs.SHORT_PRESSURE  # percent: memory pressure this high for EVICT_AFTER stops a borrower (#114)
 EVICT_AFTER = 10.0  # seconds
@@ -382,6 +383,7 @@ class Daemon:
         self._heat: dict = {}  # the latest temperatures, for dibs top
         self._throttled: deque[tuple[float, int]] = deque()  # (when, ms slowed for heat since boot), HEAT_WINDOW of them
         self._disk: dict[int, deque[tuple[float, int]]] = {}  # disk (st_dev) -> (time, bytes free)
+        self._disk_paths: dict[int, str] = {}  # disk (st_dev) -> a path on it, from the last look (#315)
         self._writes: dict[int, deque[tuple[float, int]]] = {}  # job -> (time, bytes it had written)
         self._disk_at = -math.inf
         self._disk_line: str | None = None  # what every command says while a disk is low
@@ -2079,8 +2081,9 @@ class Daemon:
         """Every DISK_EVERY, the free space of the disks the jobs use (their folders and outputs, and
         dibs's own, which holds --snapshot copies) and what each running job has written. Under DISK_LOW
         free, every dibs command says so, and what used the space lately; the session behind it is told
-        once an hour (#211). Nothing is stopped."""
-        if now - self._disk_at < DISK_EVERY:
+        once an hour (#211). Between looks, a glance at their free space each tick brings the next look
+        at once when a disk is falling fast (#315)."""
+        if now - self._disk_at < DISK_EVERY and not self._disk_falling(now):
             return
         self._disk_at = now
         jobs = self.store.jobs([State.RUNNING, State.QUEUED])
@@ -2096,9 +2099,12 @@ class Daemon:
             free = self.disk_free(path)
             if free is not None:
                 samples = self._disk.setdefault(dev, deque())
+                if samples and samples[-1][0] == now:  # this tick's glance read it already
+                    samples.pop()
                 samples.append((now, free))
                 while samples[0][0] < now - DISK_WINDOW:
                     samples.popleft()
+        self._disk_paths = disks
         for job in jobs:
             if job.state == State.RUNNING and (wrote := self._job_written(job)) is not None:
                 self._writes.setdefault(job.id, deque()).append((now, wrote))
@@ -2117,15 +2123,37 @@ class Daemon:
                 self.store.set_meta(key, repr(now))
                 self.store.add_event("disk_writer", {"session": session, "message": message}, now)
 
+    def _disk_falling(self, now: float) -> bool:
+        """A glance at the free space of the disks the last look found, which costs a microsecond, kept as
+        a sample: whether one would pass DISK_STOP_FREE before the next look, at the rate it fell since
+        the sample before (#315). A job writing 200 MB/s once took a disk from 5.6G free to 396M between
+        two looks 30 s apart."""
+        falling = False
+        for dev, path in self._disk_paths.items():
+            samples = self._disk.get(dev)
+            free = self.disk_free(path) if samples else None
+            if free is None or now <= samples[-1][0]:
+                continue
+            t, before = samples[-1]
+            rate = max(0.0, (before - free) / (now - t))
+            samples.append((now, free))
+            while samples[0][0] < now - DISK_WINDOW:
+                samples.popleft()
+            if free - rate * (self._disk_at + DISK_EVERY - now) < DISK_STOP_FREE:
+                falling = True
+        return falling
+
     def _stop_disk_writer(self, now: float, jobs: list[Job]) -> None:
-        """Under DISK_STOP_FREE free on a disk, stop the running job there that wrote at least half of its
-        drop over the last DISK_STOP_WINDOW, before the disk fills: programs that can't write then fail,
-        agent CLIs among them (#224). A disk filling from outside dibs stops no job, and --retry doesn't
-        run the stopped one again."""
+        """Under DISK_STOP_FREE free on a disk, or when it would be full within DISK_STOP_AHEAD at the
+        rate it fell since the sample before (#315), stop the running job there that wrote at least half
+        of its drop over the last DISK_STOP_WINDOW, before the disk fills: programs that can't write then
+        fail, agent CLIs among them (#224). A disk filling from outside dibs stops no job, and --retry
+        doesn't run the stopped one again."""
         for dev, samples in self._disk.items():
             recent = [s for s in samples if s[0] >= now - DISK_STOP_WINDOW]
             (t0, free0), (t1, free) = recent[0], recent[-1]
-            if free >= DISK_STOP_FREE or free0 <= free or t1 - t0 < 60:
+            soon = len(recent) >= 2 and free < (recent[-2][1] - free) / max(t1 - recent[-2][0], 1.0) * DISK_STOP_AHEAD
+            if (free >= DISK_STOP_FREE and not soon) or free0 <= free or t1 - t0 < 60:
                 continue
             wrote = {}
             for job in jobs:
