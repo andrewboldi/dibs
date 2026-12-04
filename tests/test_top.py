@@ -520,3 +520,50 @@ def test_top_scrolls_and_quits_in_a_terminal(dibs_env, tmp_path):
     for sequence in (b"\x1b[?1049h", b"\x1b[?1000h", b"\x1b[?1006h", b"\x1b[?1000l", b"\x1b[?1006l",
                      b"\x1b[?1049l", b"\x1b[?25h"):  # fmt: skip
         assert sequence in out, sequence
+
+
+class _Replies:
+    """A client answering dibs top's refreshes from a list. A timeout takes the whole wait, as the
+    socket's does."""
+
+    def __init__(self, clock, *replies):
+        self.clock, self.replies = clock, list(replies)
+
+    def call(self, op, *, io_timeout=None, **fields):
+        from dibs.cli import TOP_WAIT
+
+        assert op == "queue" and io_timeout == TOP_WAIT
+        reply = self.replies.pop(0)
+        if isinstance(reply, BaseException):
+            self.clock[0] += io_timeout
+            raise reply
+        return reply
+
+
+def test_a_refresh_dibs_doesnt_answer_keeps_the_last_screen_and_says_for_how_long(snapshot):
+    # #324: dibs top died with a traceback, twice, while the daemon was too busy to answer in 60 s.
+    import copy
+
+    from dibs.cli import _top_refresh
+
+    clock = [100.0]
+    first, later = snapshot, copy.deepcopy(snapshot)
+    client = _Replies(clock, first, TimeoutError("timed out"), ConnectionResetError(), later)
+    drawn, last, since = _top_refresh(client, None, None, clock=lambda: clock[0])
+    assert drawn is first and last is first and since is None
+    drawn, last, since = _top_refresh(client, last, since, clock=lambda: clock[0])
+    assert last is first and drawn["jobs"] == first["jobs"] and drawn["unanswered"] == 10.0
+    drawn, last, since = _top_refresh(client, last, since, clock=lambda: clock[0])
+    assert drawn["unanswered"] == 20.0  # counted from the first refresh it missed
+    screen = "\n".join(lines_of(drawn))
+    assert "no answer for 20s" in screen and "train" in screen  # the last screen, saying so
+    drawn, last, since = _top_refresh(client, last, since, clock=lambda: clock[0])
+    assert drawn is later and since is None and "no answer" not in "\n".join(lines_of(drawn))
+
+
+def test_dibs_top_says_it_waits_before_dibs_first_answers():
+    from dibs.cli import _top_refresh
+
+    clock = [100.0]
+    drawn, last, since = _top_refresh(_Replies(clock, TimeoutError("timed out")), None, None, clock=lambda: clock[0])
+    assert drawn is None and last is None and since == 100.0

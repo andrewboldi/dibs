@@ -479,6 +479,23 @@ def _scrolled(offset: int, page: int, action: str) -> int:
     return max(0, offset + step)
 
 
+TOP_WAIT = 10.0  # seconds a dibs top refresh waits for dibs before saying it hasn't answered (#324)
+
+
+def _top_refresh(client, last: dict | None, since: float | None,
+                 clock=time.monotonic) -> tuple[dict | None, dict | None, float | None]:  # fmt: skip
+    """What dibs top draws next: dibs's answer, or, when it doesn't answer within TOP_WAIT, the last
+    answer with how long dibs hasn't answered; a traceback used to end dibs top (#324). None before a
+    first answer. With it, the last answer and since when dibs hasn't answered."""
+    asked = clock()
+    try:
+        answer = client.call("queue", io_timeout=TOP_WAIT)
+    except OSError:  # a timeout, or the connection dropped as dibs restarted
+        since = asked if since is None else since
+        return ({**last, "unanswered": clock() - since} if last is not None else None), last, since
+    return answer, answer, None
+
+
 def cmd_top(args, paths: Paths, _) -> int:
     client = dc.Client(paths)
     home = Path.home()
@@ -494,11 +511,16 @@ def cmd_top(args, paths: Paths, _) -> int:
     # Alternate screen, no cursor, and mouse reporting so the wheel scrolls, in tmux too (#167).
     sys.stdout.write("\033[?1049h\033[?25l\033[?1000h\033[?1006h")
     offset, page, pending = 0, 1, b""
+    last = since = None
     try:
         while True:
             size = shutil.get_terminal_size()
-            frame, offset, page = render.top_screen(client.call("queue"), width=size.columns, height=size.lines,
-                                                    color=True, offset=offset, names=agents.session_names(home))  # fmt: skip
+            drawn, last, since = _top_refresh(client, last, since)
+            if drawn is None:
+                frame = f"dibs hasn't answered for {format_duration(time.monotonic() - since)}; still trying. q quits."
+            else:
+                frame, offset, page = render.top_screen(drawn, width=size.columns, height=size.lines, color=True,
+                                                        offset=offset, names=agents.session_names(home))  # fmt: skip
             sys.stdout.write("\033[H" + frame.replace("\n", "\033[K\n") + "\033[K\033[J")
             sys.stdout.flush()
             ready, _, _ = select.select([fd] if saved else [], [], [], 1.0)
