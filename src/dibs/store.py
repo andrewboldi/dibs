@@ -181,6 +181,25 @@ class Store:
         """Finished jobs that ended before t (found by the ended column, not by decoding every job)."""
         return self._finished("<", t)
 
+    def ran_again(self, job: Job, session: str, since: float) -> bool:
+        """Whether the session submitted the same command in the same folder again at or after since, in
+        any state: found by the command index, not by decoding every job since (#320)."""
+        return self._db.execute(
+            "SELECT 1 FROM jobs WHERE command = ? AND id != ? AND json_extract(data, '$.session') = ? "
+            "AND json_extract(data, '$.submitted') >= ? LIMIT 1",
+            (_command(job.cwd, job.argv), job.id, session, since),
+        ).fetchone() is not None
+
+    def done_times(self, session: str, since: float) -> list[tuple]:
+        """(started, ended, time asleep, estimate) of the session's jobs that finished well at or after
+        since, read without decoding each job (#320)."""
+        return self._db.execute(
+            "SELECT json_extract(data, '$.started'), ended, json_extract(data, '$.asleep'), "
+            "json_extract(data, '$.request.time') FROM jobs "
+            "WHERE state = ? AND ended >= ? AND json_extract(data, '$.session') = ?",
+            (str(State.DONE), since, session),
+        ).fetchall()
+
     def finished_since(self, t: float) -> list[Job]:
         """Finished jobs that ended at or after t."""
         return self._finished(">=", t)
