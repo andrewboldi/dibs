@@ -45,3 +45,29 @@ def test_a_slow_pass_is_logged(make_daemon, caplog, monkeypatch):
     d.tick()
     took = [float(m.group(1)) for r in caplog.records if (m := re.search(r"a pass took (\d+\.\d) s", r.getMessage()))]
     assert took and took[0] >= 7.0
+
+
+def test_a_pass_stuck_in_a_step_writes_where_to_the_log_and_a_quick_one_writes_nothing(make_daemon, monkeypatch):
+    # #327: on 12-04 six passes took 36-71 s, with nothing starting, and the log said only how long they took.
+    import time
+
+    import dibs.daemon as daemon_mod
+
+    d = make_daemon()
+    log = d.paths.daemon_log
+    d.tick()
+    assert not log.exists() or "stuck_in_the_disk_watch" not in log.read_text()
+    monkeypatch.setattr(daemon_mod, "STUCK_PASS", 0.2)
+
+    def stuck_in_the_disk_watch(now):
+        time.sleep(0.6)
+
+    d._watch_disk = stuck_in_the_disk_watch
+    d.tick()
+    text = log.read_text()
+    assert "stuck_in_the_disk_watch" in text and "_tick" in text, text[-2000:]
+    del d._watch_disk  # the next pass is quick again: nothing more is written
+    size = log.stat().st_size
+    d.tick()
+    time.sleep(0.3)
+    assert log.stat().st_size == size
