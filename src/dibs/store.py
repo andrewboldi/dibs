@@ -111,12 +111,19 @@ class Store:
         return job.id
 
     def update_job(self, job: Job) -> None:
+        self.update_jobs([job])
+
+    def update_jobs(self, jobs: Iterable[Job]) -> None:
+        """Save these jobs in one transaction: each commit waits for the disk (#318)."""
+        rows = [(str(job.state), json.dumps(job_to_dict(job, include_env=True)), job.ended,
+                 _command(job.cwd, job.argv), _script(job.cwd, job.argv), script_name(job.argv), job.id) for job in jobs]  # fmt: skip
+        if not rows:
+            return
         with self._db:
-            self._db.execute(
+            self._db.executemany(
                 "UPDATE jobs SET state = ?, data = ?, ended = ?, command = ?, script = ?, script_name = ? WHERE id = ?",
-                (str(job.state), json.dumps(job_to_dict(job, include_env=True)), job.ended,
-                 _command(job.cwd, job.argv), _script(job.cwd, job.argv), script_name(job.argv), job.id),
-            )  # fmt: skip
+                rows,
+            )
 
     def earlier_runs(self, cwd: str, argv: list[str], limit: int = 3) -> list[Job]:
         """Finished runs of this command in this folder, newest first."""

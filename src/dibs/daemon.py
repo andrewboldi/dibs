@@ -533,7 +533,7 @@ class Daemon:
             j.tag += counted
             if j.plain_tag is not None:
                 j.plain_tag += counted
-            self.store.update_job(j)
+        self.store.update_jobs(passed)
         self.paths.job_dir(job.id).mkdir(mode=0o700, parents=True, exist_ok=True)
         if staged is not None:  # it runs this copy of its code, moved into its folder (#172)
             os.rename(staged, self.paths.job_dir(job.id) / "snapshot")
@@ -692,11 +692,13 @@ class Daemon:
         then take in turns (#226): the earlier of a job's old and new place would let the session's
         places drift earlier and duplicate, as the turns move them between its jobs. A replacement that kept
         its place lines up where the job it replaced did (#184, #282); one made before #282 keeps the place it
-        kept. folders_only: nothing to do for a session in one folder."""
+        kept. folders_only: nothing to do for a session in one folder. The jobs whose places changed are
+        saved together: a commit each kept dibs from answering while a long line was saved (#318)."""
         own = sorted((j for j in self.store.jobs([State.QUEUED]) if j.session == session), key=lambda j: (lined_at(j), j.id))
         folders = len({self._place(j.cwd) for j in own}) >= 2
         if folders_only and not folders:
             return
+        saved = {j.id: (j.tag, j.plain_tag) for j in own}
         lined: list[Job] = []
         new: dict[int, list[float]] = {}  # job id -> [tag, plain tag]
         for j in own:
@@ -716,27 +718,23 @@ class Daemon:
                 tag, plain = min(tag, j.tag), min(plain, j.plain_tag if j.plain_tag is not None else plain)
             elif j.kept is not None and j.lined is None:  # made before #282, lined up at its own submit
                 tag, plain = min(tag, j.kept[0]), min(plain, j.kept[1])
-            if (tag, plain) != (j.tag, j.plain_tag):
-                j.tag, j.plain_tag = tag, plain
-                self.store.update_job(j)
-        self._turns(session, self.clock())
+            j.tag, j.plain_tag = tag, plain
+        self._turns(session, self.clock(), own)
+        self.store.update_jobs([j for j in own if (j.tag, j.plain_tag) != saved[j.id]])
 
-    def _turns(self, session: str, now: float) -> None:
-        """Hand a session's places in line to its waiting jobs in the order its folders take turns (#226):
-        a coding agent's subagents share its session id, and one subagent's batch held its siblings'
-        jobs back for hours. The places stay the session's, so no other session's job moves; and with
-        one folder waiting, the order is the one the places were made in."""
-        own = [j for j in self.store.jobs([State.QUEUED]) if j.session == session]
+    def _turns(self, session: str, now: float, own: list[Job]) -> None:
+        """Hand a session's places in line to its waiting jobs, own, in the order its folders take turns
+        (#226): a coding agent's subagents share its session id, and one subagent's batch held its
+        siblings' jobs back for hours. The places stay the session's, so no other session's job moves;
+        and with one folder waiting, the order is the one the places were made in. Sets their places
+        only: the caller saves them."""
         if len({self._place(j.cwd) for j in own}) < 2:
             return
         places = folder_places(own, self._place, self._turn_owed(session, now))
         order = sorted(own, key=lambda j: (places[j.id][0], lined_at(j), j.id))
         slots = sorted((j.tag, j.plain_tag if j.plain_tag is not None else j.tag) for j in own)
         for j, (tag, plain) in zip(order, slots):
-            tag, plain = max(tag, lined_at(j)), max(plain, lined_at(j))  # never ahead of its own submit (#282)
-            if (tag, plain) != (j.tag, j.plain_tag):
-                j.tag, j.plain_tag = tag, plain
-                self.store.update_job(j)
+            j.tag, j.plain_tag = max(tag, lined_at(j)), max(plain, lined_at(j))  # never ahead of its own submit (#282)
 
     def _turn_owed(self, session: str, now: float) -> dict[str, float]:
         """What each of the session's folders owes for boosts that passed a sibling's job (#226), by folder;
