@@ -71,3 +71,21 @@ def test_a_cancel_makes_as_many_disk_syncs_before_a_long_line_as_before_a_short_
     _line(d, folders, 35, now)
     long = _syncs(d, lambda: d.cancel([first[1]]))
     assert long == short, (short, long)
+
+
+def test_a_cancel_of_many_waiting_jobs_makes_as_many_disk_syncs_as_a_cancel_of_a_few(make_daemon, tmp_path):
+    # #322: the same session cancelled 24, 46, 57 and 62 jobs in single calls, and each job lined its
+    # session up again: a 50-job cancel still held dibs for 4.5 s after #318's fix.
+    now = [1000.0]
+    d = _blocked(make_daemon, tmp_path, now)
+    jobs = _line(d, _trees(tmp_path), 60, now)
+    few = _syncs(d, lambda: d.cancel(jobs[:4]))
+    many = _syncs(d, lambda: d.cancel(jobs[4:44]))
+    assert many == few, (few, many)
+
+
+def test_a_job_named_twice_in_one_cancel_is_cancelled_once(make_daemon, tmp_path):
+    now = [1000.0]
+    d = _blocked(make_daemon, tmp_path, now)
+    (j,) = _line(d, [tmp_path], 1, now)
+    assert d.cancel([j, j]) == {"ok": True, "cancelled": [j], "errors": [f"job {j} already cancelled"]}
