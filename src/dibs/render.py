@@ -751,7 +751,10 @@ def _machine(snapshot: dict, width: int) -> list[_Line]:
         lines.append(_Line(("load   ", None), *_spark(cores, len(cap["cpus"]), meter), (f"   busy cores, last {span}", "2")))
     names = sorted({g["name"] for g in cap["gpus"]})
     gpus = ", ".join(names) if len(names) > 1 else (f"{len(cap['gpus'])}× " if len(cap["gpus"]) > 1 else "") + "".join(names)
-    return _panel(width, lines, title=[("dibs", "1")], note=[(time.strftime("%H:%M:%S", time.localtime(now)), None)],
+    unanswered = snapshot.get("unanswered")  # dibs top's last screen, while dibs doesn't answer (#324)
+    note = ([(f"no answer for {format_duration(unanswered)}", _WARN_SGR)] if unanswered is not None
+            else [(time.strftime("%H:%M:%S", time.localtime(now)), None)])  # fmt: skip
+    return _panel(width, lines, title=[("dibs", "1")], note=note,
                   foot=[(gpus, "2")] if gpus else (), foot_note=[(f"guard {guard.get('mode', '?')}", "2")])  # fmt: skip
 
 
