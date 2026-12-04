@@ -6,6 +6,7 @@ and never touches running jobs: they're adopted again on start (recover).
 
 import asyncio
 import contextlib
+import faulthandler
 import fcntl
 import json
 import logging
@@ -121,6 +122,7 @@ WAKE_LOST_AFTER = 60.0  # seconds idle after a wake before a job computing when 
 ADVISE_EVERY = 3600.0  # seconds: each kind of advice, at most this often per session and script (#169)
 SHORTAGE_LOG_EVERY = 60.0  # seconds: while short of memory, what the relief did, logged this often (#191)
 SLOW_PASS = 5.0  # seconds: a pass of the daemon's loop this long is logged (#191)
+STUCK_PASS = 20.0  # seconds: a pass still running this long writes every thread's stack to daemon.log (#327)
 HOLDERS_EVERY = 10.0  # seconds: what holds RAM outside dibs is read this often (#164)
 ADVISE_RUNS = 5  # runs of a script it takes to say how it uses what it asks for (#169)
 LONGEST_RUNS = 3  # earlier runs like a job it takes to expect an overrun as long as the longest (#227)
@@ -1190,11 +1192,17 @@ class Daemon:
 
     def tick(self) -> None:
         """Called about once a second: notice finished jobs, push stops along, start what can start. A slow
-        pass is logged: the relief of a memory shortage needs it to keep up (#191)."""
+        pass is logged: the relief of a memory shortage needs it to keep up (#191). One still running after
+        STUCK_PASS writes every thread's stack to daemon.log, so a stall names the call it's stuck in (#327):
+        while a pass runs, dibs answers no command."""
         began = time.monotonic()
+        stacks = self._arm_stacks()
         try:
             self._tick()
         finally:
+            if stacks is not None:
+                faulthandler.cancel_dump_traceback_later()
+                stacks.close()
             took = time.monotonic() - began
             now = self.clock()
             self._passes.append((now, took))
@@ -1202,6 +1210,16 @@ class Daemon:
                 self._passes.popleft()
             if took >= SLOW_PASS:
                 log.info("a pass took %.1f s", took)
+
+    def _arm_stacks(self):
+        """The log file a stuck pass's stacks go to, with the dump armed; None if it can't be opened. Opened at
+        each pass, so the log's rotation can't leave it writing to the old file."""
+        try:
+            stacks = open(self.paths.daemon_log, "a")
+        except OSError:
+            return None
+        faulthandler.dump_traceback_later(STUCK_PASS, file=stacks)
+        return stacks
 
     def _tick(self) -> None:
         now = self.clock()
