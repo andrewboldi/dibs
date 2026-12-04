@@ -561,9 +561,9 @@ class Daemon:
         # How the session's recent estimates compared with real run times (#95): feedback only, the
         # estimate is never rescaled.
         ratios = [
-            (j.ended - j.started - j.asleep) / j.request.time
-            for j in self.store.finished_since(now - 86400)
-            if j.session == session and j.state == State.DONE and j.started and j.ended and j.request.time > 0
+            (ended - started - (asleep or 0.0)) / estimate
+            for started, ended, asleep, estimate in self.store.done_times(session, now - 86400)
+            if started and ended and estimate and estimate > 0
         ]
         if len(ratios) >= 5:
             response["estimates"] = {"jobs": len(ratios), "median": statistics.median(ratios)}
@@ -1748,9 +1748,7 @@ class Daemon:
         if job is None or job.state != State.FAILED or self.store.get_meta(f"seen:{job.id}") is not None:
             return None
         ended = job.ended or event["time"]
-        later = self.store.jobs([State.QUEUED, State.RUNNING]) + self.store.finished_since(ended)
-        if any(j.session == session and j.id != job.id and j.submitted >= ended and (j.argv, j.cwd) == (job.argv, job.cwd)
-               for j in later):  # fmt: skip
+        if self.store.ran_again(job, session, ended):  # it knows the job ended
             return None
         ran = ended - job.started - (job.asleep or 0.0) if job.started is not None else None
         return {"time": event["time"], "kind": "failed", "job": job.id, "exit_code": job.exit_code, "ran": ran,
