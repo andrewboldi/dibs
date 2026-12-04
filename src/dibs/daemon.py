@@ -672,17 +672,37 @@ class Daemon:
 
     def cancel(self, ids: list[int]) -> dict:
         now = self.clock()
-        cancelled, errors = [], []
+        cancelled, errors, waiting = [], [], {}
         for job_id in ids:
             job = self.store.get_job(job_id)
             if job is None:
                 errors.append(f"no job {job_id}")
+            elif job.id in waiting:
+                errors.append(f"job {job_id} already {State.CANCELLED}")
+            elif job.state == State.QUEUED:
+                waiting[job.id] = job
+                cancelled.append(job_id)
             elif self._cancel_job(job, now):
                 cancelled.append(job_id)
             else:
                 errors.append(f"job {job_id} already {job.state}")
+        self._cancel_waiting(list(waiting.values()), now)
         self.schedule()
         return {"ok": True, "cancelled": cancelled, "errors": errors}
+
+    def _cancel_waiting(self, jobs: list[Job], now: float) -> None:
+        """Cancel waiting jobs together (#322): saved in one transaction, and each session lined up once,
+        after all of them; one by one, a 62-job cancel held dibs for minutes. The line ends the same: a
+        fresh line depends only on the jobs still waiting, and in one folder places only move earlier."""
+        for job in jobs:
+            job.state, job.ended, job.reason = State.CANCELLED, now, "cancelled"
+        self.store.update_jobs(jobs)
+        for job in jobs:
+            # It never ran: it hands back what it carried and takes back what it left (#90).
+            self._add_owed(job.session, job.owed_carried - job.owed_left, now)
+            self._notify(job)
+        for session in dict.fromkeys(j.session for j in jobs):
+            self._reline(session)
 
     def _reline(self, session: str, folders_only: bool = False) -> None:
         """Line a session's waiting jobs up again by submit()'s rules, in the order they came, behind its
