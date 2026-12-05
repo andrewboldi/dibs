@@ -1183,7 +1183,10 @@ class Daemon:
         # using, as a borrower (#86), which a job retried after the machine ran out may not do. Any
         # job may borrow (#148): --retry decides whether one dibs has to stop runs again.
         unreserved = self.capacity.mem - self._outside_mem(now, running) - sum(_limit(j) + self._escaped_recent(j, now) for j in running)
-        spare, keep = self._spare(running)  # for headroom at launch (#249)
+        spare, keep = self._spare(running, launch=True)  # for headroom at launch (#249)
+        # Headroom out and unused: running jobs', and what this pass gives. With borrowing off, a launch's step
+        # comes only from RAM nobody reserved, and none of that is free for it either (#339).
+        given = sum(j.hard_limit - _limit(j) for j in running if j.hard_limit and j.hard_limit > _limit(j))
         for start in current.starts:
             job = by_id[start.job_id]
             borrowed = job.request.mem > unreserved
@@ -1191,13 +1194,15 @@ class Daemon:
                 continue
             unreserved -= job.request.mem
             # While the machine has RAM free, its hard limit sits a step above its request, which the plan
-            # still counts: a fast jump past the request is caught at dibs's next look (#249). What starts
-            # in this pass, and what it's given, comes off the free RAM first, so grants don't compound.
+            # still counts: a fast jump past the request is caught at dibs's next look (#249). With borrowing
+            # off, only while nobody has reserved that RAM either (#339). What starts in this pass, and what
+            # it's given, comes off the free RAM first, so grants don't compound.
             spare -= job.request.mem
             step = max(GiB, int(job.request.mem * GROW_SHARE))
+            room = spare if self.config.borrow_ram else min(spare, unreserved - given)
             job.hard_limit = None
-            if not (job.request.exclusive or job.no_borrow or borrowed) and _room_for(step, spare, keep):
-                job.hard_limit, spare = job.request.mem + step, spare - step
+            if not (job.request.exclusive or job.no_borrow or borrowed) and _room_for(step, room, keep):
+                job.hard_limit, spare, given = job.request.mem + step, spare - step, given + step
             job.borrowed_ram = borrowed
             job.cpu_ids, job.gpu_ids = list(start.cpu_ids), list(start.gpu_ids)
             job.started, job.state = now, State.RUNNING
@@ -1693,13 +1698,14 @@ class Daemon:
             self._event("advice", {"session": job.session, "job": job.id, "message": message}, now)
         self.store.update_jobs(reached)  # one commit, however many reached it on this tick (#318)
 
-    def _spare(self, running: list[Job]) -> tuple[int, int]:
+    def _spare(self, running: list[Job], launch: bool = False) -> tuple[int, int]:
         """RAM the machine really has free beyond what dibs planned, and what must stay free: available
         memory, less headroom running jobs were launched with and haven't used yet (it doesn't show as
-        used), when borrowing is on and memory pressure is low; 0 otherwise. Used for growing into other
+        used), when memory pressure is low and borrowing is on, or for headroom at `launch`, which with
+        borrowing off comes only from RAM nobody reserved (#339); 0 otherwise. Used for growing into other
         jobs' margins (#228) and for headroom at launch (#249)."""
         info = self._meminfo()
-        if not info or not self.config.borrow_ram or self._machine_pressure() >= MARGIN_PRESSURE:
+        if not info or not (self.config.borrow_ram or launch) or self._machine_pressure() >= MARGIN_PRESSURE:
             return 0, 0
         unused = sum(j.hard_limit - _limit(j) for j in running if j.hard_limit and j.hard_limit > _limit(j))
         # A young job with no earlier runs may still be growing into its request, which free memory

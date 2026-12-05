@@ -33,8 +33,8 @@ show, for CPU and each GPU, what jobs reserved (in their colours), what programs
 (grey) and what's free. For RAM and swap, each job's segment is what it holds now (`█`), then, in a
 shade of its colour (`▓`), the rest of its reservation on the RAM meter, or of its swap limit on the
 swap meter: half its RAM request, none for an `--exclusive` job (#309, #331). Programs outside dibs are
-grey (`▒`), and free space is light (`░`). dibs lends RAM jobs reserved but aren't using (below), so
-reservations can add up past the RAM. When they do, what's in use stays to scale, the shaded parts
+grey (`▒`), and free space is light (`░`). With `borrow_ram` on, dibs lends RAM jobs reserved but aren't
+using (below), so reservations can add up past the RAM. When they do, what's in use stays to scale, the shaded parts
 shrink to fit what's left, and the meter's right edge turns the warning colour. Its load row shows the
 machine's busy cores over the last 10 minutes. RAM in use outside dibs is never handed out; CPU busy outside dibs is
 only shown, since dibs still starts a job on cores another program keeps busy: the job's threads
@@ -77,8 +77,18 @@ and its session is told once (#265). A job that doesn't fit beside it waits with
 other job is running, and no job starts beside it. It is still pinned to its own `--cpus` and sees
 only its own GPUs; in the plan it holds everything.
 
-**RAM by use.** Agents reserve more RAM than their jobs use, and each job keeps its own reservation
-as a hard cap. To let others use what sits idle, dibs plans with what a running job uses: the most it
+**RAM by request.** A running job counts at the RAM it asked for, or at the limit it grew to past it:
+dibs doesn't guess that a job will use less than it asked for (#339). Agents do reserve more than
+their jobs use, so when a job and its script's last runs used far less, its agent is told what
+`--mem` would do (#336); until agents trim their requests, jobs wait for RAM that sits reserved and
+unused. A job may still grow past its request into RAM nobody reserved (#155), and while nobody has
+reserved it (headroom other jobs were launched with counts as taken), a job launches with its hard
+limit a step above its request, so a quick jump past the request isn't killed (#249). The plan still
+counts the request, so a job that starts later may reserve that RAM; if the first job then jumps into
+it, it counts at that limit from then on, and is the first given back when the machine runs short.
+
+**RAM by use**, with `borrow_ram = true`. Each job keeps its own reservation as a hard cap. To let
+others use what sits idle, dibs plans with what a running job uses: the most it
 used over the last ten minutes, with no margin, never more than its limit (for ten minutes after dibs
 restarts, its peak so far). For its first ten minutes, while it may still be growing, a job counts at
 least at half its reservation, or half its earlier runs' peak if it has some (#266); it counts whole
@@ -86,8 +96,10 @@ once it grew past its reservation or while dibs can't see what it holds, and an 
 counts whole.
 Any job may start in the RAM this frees (#148), as long as it leaves the machine `ram_reserve` free
 by that count (1.5G by default): it is marked as borrowing and runs with a high OOM score, and a job
-grows into such RAM on the same terms. The machine is short of memory when less than
-that is available and swap is nearly full (under 2G free) or memory pressure (PSI some avg10) reaches
+grows into such RAM on the same terms. No job starts this way while pressure is above 10%.
+
+**Running short**, with either setting. The machine is short of memory when less than `ram_reserve`
+is available and swap is nearly full (under 2G free) or memory pressure (PSI some avg10) reaches
 10%, or when pressure stays above 40% with less than a fifth of the RAM available; with room in swap
 and no pressure, the kernel first moves idle programs' memory there. Pressure from a job waiting on
 memory at its own limit is that job's: it doesn't count. After 10 seconds short, dibs stops one thing
@@ -102,7 +114,7 @@ since starting it there was dibs's choice; any other fails with a note to resubm
 Pressure with RAM to spare stops nothing: it comes from one job stalling inside itself, at its own
 limit or while the kernel compacts memory for huge pages, or from the minute after a real shortage,
 while pages pushed out to swap come back in (pressure stayed at 99.5% for a minute with half the RAM
-free). No job starts this way while pressure is above 10%. `borrow_ram = false` turns it off.
+free).
 
 **Momentum.** For a project working better than expected and held up by another project's jobs,
 the user can agree to a boost: the agent asks them in plain words and, after their yes, records it
@@ -206,11 +218,11 @@ guard = "all"        # "all" stops GPU processes outside dibs, and the largest p
                      # when memory runs short; "warn" only lists them, "off"
 guard_allow = ["ollama"]
 guard_desktop = true # leave alone GPU programs launched from the desktop (not terminals or editors)
-borrow_ram = true    # let jobs start in RAM other jobs reserved but aren't using
+borrow_ram = false   # true plans RAM by use: jobs start in RAM others reserved but aren't using
 huge_pages = false   # true lets jobs have transparent huge pages; off, a job never waits on the
                      # kernel to find or make one
-ram_reserve = "1.5G" # RAM the machine keeps free; jobs started on others' unused RAM are stopped
-                     # first when it runs short, before any program outside dibs
+ram_reserve = "1.5G" # less available than this, with swap nearly full or pressure, is a shortage;
+                     # a launch's headroom leaves it free, and so do jobs started by borrow_ram
 keep_days = 14       # how long finished jobs' logs are kept
 agent_files = ["~/.cursor/rules/dibs.mdc"]   # more instructions files for dibs setup
 ```

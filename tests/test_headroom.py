@@ -13,8 +13,9 @@ from dibs.units import GiB
 WAIT = "import os, time\nwhile not os.path.exists({!r}): time.sleep(0.02)"
 
 
-def _daemon(make_daemon, monkeypatch, *, used, borrow=True):
-    """A 16G machine with `used` of it in use, and the hard limits dibs launches jobs with."""
+def _daemon(make_daemon, monkeypatch, *, used, borrow=True, mem=16 * GiB):
+    """A machine of `mem` (16G) with `used` of it in use, and the hard limits dibs launches jobs with. borrow
+    None: the default, off (#339)."""
     limits = {}
     real = launcher.launch
 
@@ -23,7 +24,8 @@ def _daemon(make_daemon, monkeypatch, *, used, borrow=True):
         return real(j, paths, **kw)
 
     monkeypatch.setattr(launcher, "launch", launch)
-    d = make_daemon(config=Config(borrow_ram=borrow), cap=capacity(mem=16 * GiB), meminfo=lambda: (16 * GiB, used))
+    config = Config() if borrow is None else Config(borrow_ram=borrow)
+    d = make_daemon(config=config, cap=capacity(mem=mem), meminfo=lambda: (mem, used))
     return d, limits
 
 
@@ -37,13 +39,49 @@ def test_a_job_gets_a_step_of_headroom_while_the_machine_has_room(make_daemon, t
     run_until(d, lambda: finished(d, a))
 
 
-def test_no_headroom_without_room_or_with_borrowing_off(make_daemon, tmp_path, monkeypatch):
-    for used, borrow in ((14 * GiB, True), (4 * GiB, False)):  # 2G available; or borrowing switched off
-        d, limits = _daemon(make_daemon, monkeypatch, used=used, borrow=borrow)
+def test_no_headroom_without_room(make_daemon, tmp_path, monkeypatch):
+    for borrow in (True, None):  # 2G available
+        d, limits = _daemon(make_daemon, monkeypatch, used=14 * GiB, borrow=borrow)
         a = submit(d, tmp_path, [PY, "-c", "pass"], mem=2 * GiB)
         assert limits[a] is None and job(d, a).hard_limit is None
         run_until(d, lambda: finished(d, a))
         d.close()
+
+
+def test_by_default_headroom_comes_only_from_ram_nobody_reserved(make_daemon, tmp_path, monkeypatch):
+    # #339, choice (b) of #249: with RAM planned by what jobs ask for, a job still launches a step above its
+    # request, so a quick jump past it isn't killed, but only into RAM nobody reserved: not into RAM
+    # another job reserved and isn't using.
+    d, limits = _daemon(make_daemon, monkeypatch, used=4 * GiB, borrow=None)
+    go = tmp_path / "go"
+    wait = [PY, "-c", WAIT.format(str(go))]
+    a = submit(d, tmp_path, wait, mem=2 * GiB)
+    assert limits[a] == 3 * GiB  # 10G left that nobody reserved
+    b = submit(d, tmp_path, [*wait, "b"], mem=8 * GiB)
+    j = job(d, b)
+    j.history_mem = GiB  # sized by its earlier runs: not a young job still growing into its 8G
+    d.store.update_job(j)
+    c = submit(d, tmp_path, [*wait, "c"], mem=GiB)
+    assert limits[c] is None  # the free RAM it would jump into is b's, reserved and unused
+    go.touch()
+    run_until(d, lambda: all(finished(d, i) for i in (a, b, c)))
+
+
+def test_by_default_headroom_never_reaches_into_headroom_given_before(make_daemon, tmp_path, monkeypatch):
+    # Review of #339: a 16G job launched with a 20G limit, and a later 10G one was given 12.5G: 32.5G of
+    # limits on 32G, as the RAM nobody reserved left out the first job's unused headroom.
+    d, limits = _daemon(make_daemon, monkeypatch, used=GiB // 4, borrow=None, mem=32 * GiB)
+    go = tmp_path / "go"
+    wait = [PY, "-c", WAIT.format(str(go))]
+    a = submit(d, tmp_path, wait, mem=16 * GiB)
+    assert limits[a] == 20 * GiB
+    j = job(d, a)
+    j.history_mem = GiB  # sized by its earlier runs: not a young job still growing into its 16G
+    d.store.update_job(j)
+    c = submit(d, tmp_path, [*wait, "c"], mem=10 * GiB)
+    assert limits[c] is None  # 5.75G nobody reserved, 4G of it a's headroom: no room for a 2.5G step
+    go.touch()
+    run_until(d, lambda: finished(d, a) and finished(d, c))
 
 
 def test_headroom_granted_in_one_pass_doesnt_compound(make_daemon, tmp_path, monkeypatch):
@@ -96,8 +134,9 @@ def test_the_help_says_a_job_has_a_step_of_room_past_its_mem_while_ram_is_free()
     from dibs.instructions import AGENT_HELP
 
     text = " ".join(AGENT_HELP.split())
-    assert "While the machine has RAM free, a job's limit sits a step (a quarter of --mem, at least 1G) above it" in text
+    assert "While RAM nobody reserved is free, a job's limit sits a step (a quarter of --mem, at least 1G) above it" in text  # #339
     assert "so a quick jump past --mem stays in RAM" in text  # past the step, it spills into swap (#257)
+    assert "a job that jumps into it is the first stopped if the machine runs short" in text  # review of #339
 
 
 def test_a_young_jobs_unallocated_request_counts_against_headroom_in_later_passes(make_daemon, tmp_path, monkeypatch):

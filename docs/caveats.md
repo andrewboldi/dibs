@@ -68,13 +68,17 @@ What dibs doesn't do, or does only partly. Each item says what happens and what 
   for a minute after the wake, its session is told (#292): with NVML, by the job's own use of the
   GPU; with nvidia-smi alone, only when no other job holds memory on that GPU. dibs doesn't read
   AMD GPUs' use yet, so on AMD nothing is said.
-- **RAM is planned by use, so the machine can run short.** dibs lets jobs start in RAM other jobs
-  reserved but aren't using. If those jobs (or programs outside dibs) then grow, the machine runs
-  short: dibs stops the newest job that started this way once memory pressure stays high while
-  little RAM is available, or the kernel kills it first (it runs with a high OOM score), and its work
-  so far is lost: with `--retry` dibs runs it again within RAM nobody reserved, and without it the
-  job fails with a note to resubmit it.
-  `borrow_ram = false` plans by reservations only.
+- **RAM is planned by what jobs ask for, so jobs wait on RAM nobody uses.** dibs counts a running
+  job at its reservation, however little of it the job uses: it doesn't guess that a job will use
+  less than it asked for (#339). It tells an agent when a job and its script's last runs used far
+  less than they asked for (#336); until agents trim their requests, jobs wait for RAM that sits
+  reserved and unused.
+  `borrow_ram = true` plans by use instead, and lets jobs start in RAM other jobs reserved but aren't
+  using. Then the machine can run short: if those jobs (or programs outside dibs) grow, dibs stops
+  the newest job that started this way once memory pressure stays high while little RAM is
+  available, or the kernel kills it first (it runs with a high OOM score), and its work so far is
+  lost: with `--retry` dibs runs it again within RAM nobody reserved, and without it the job fails
+  with a note to resubmit it.
 - **Jobs' environments are stored.** To run a job with the submitter's virtualenv and settings,
   dibs keeps its environment, which can include API keys, in `~/.local/state/dibs/dibs.db`. Only
   you can read the file. Finished jobs are deleted after `keep_days` (14 days by default).

@@ -82,8 +82,10 @@ def test_the_agent_help_says_a_job_may_grow_into_ram_others_reserved_and_is_stop
     from dibs.instructions import AGENT_HELP
 
     text = " ".join(AGENT_HELP.split())
-    assert "into RAM other jobs reserved but aren't using" in text and "the first one stopped" in text
-    assert "or, while the machine has RAM free, into the room dibs keeps beside other jobs" in text  # #228
+    assert "may grow past it into RAM no other job reserved" in text and "the first one stopped" in text  # #155
+    assert ("Where borrow_ram is on, dibs also starts jobs in RAM others reserved but aren't using, and grows jobs "
+            "into it") in text  # #182, off by default since #339
+    assert "while the machine has RAM free, into the room it keeps beside other jobs" in text  # #228
 
 
 def _no_lend(make_daemon, tmp_path, *, used, pressure=0.0, borrow=True):

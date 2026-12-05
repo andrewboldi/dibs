@@ -832,11 +832,12 @@ def test_submit_tells_the_session_how_its_estimates_compared(daemon, tmp_path):
 
 def _borrowing(make_daemon, tmp_path, monkeypatch, *, ran, pressure=0.0, config=None, now=None, retry=True,
                meminfo=None, mem=8 * GiB):  # fmt: skip
-    """Job A reserves 12G of 16G and has used 2G after `ran` seconds; job B then asks for `mem`, 8G."""
+    """Job A reserves 12G of 16G and has used 2G after `ran` seconds; job B then asks for `mem`, 8G. With
+    borrowing on, unless `config` says otherwise: it's off by default (#339)."""
     from dibs.machine import Config
 
     now = now or [time.time()]
-    d = make_daemon(config=config or Config(), clock=lambda: now[0], meminfo=meminfo or (lambda: (16 * GiB, 2 * GiB)),
+    d = make_daemon(config=config or Config(borrow_ram=True), clock=lambda: now[0], meminfo=meminfo or (lambda: (16 * GiB, 2 * GiB)),
                     pressure=pressure if callable(pressure) else (lambda: pressure))  # fmt: skip
     a, stat, go = _job_holding(d, tmp_path, monkeypatch, 12 * GiB)
     stat.write_text(f"anon {2 * GiB}\nshmem 0\n")
@@ -1534,10 +1535,12 @@ def test_a_job_grows_only_when_its_limit_can_really_be_raised(make_daemon, tmp_p
 
 
 def test_a_job_killed_at_a_raised_limit_says_so_and_what_to_ask_for(make_daemon, tmp_path, monkeypatch):
-    # Grown into RAM nobody reserved (#155). Borrowing off, so it isn't launched with headroom (#249).
-    from dibs.machine import Config
-
-    d, a, hold, limits, go = _growing(make_daemon, tmp_path, monkeypatch, config=Config(borrow_ram=False))
+    # Grown into RAM nobody reserved (#155), from a launch at its request, as when the RAM above it was
+    # reserved then: no headroom (#249, #339).
+    d, a, hold, limits, go = _growing(make_daemon, tmp_path, monkeypatch)
+    j = job(d, a)
+    j.hard_limit = None
+    d.store.update_job(j)
     hold(int(7.2 * GiB))
     real_read_exit = launcher.read_exit
     monkeypatch.setattr(
