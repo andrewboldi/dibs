@@ -18,7 +18,10 @@ short of memory, dibs stops the largest program running outside it.
 Give every job a --title saying what it does in plain words: the user watches `dibs top` to see
 what's running, and a script name or label means nothing to them. Then `dibs wait ID` (in the
 background if your commands time out), `dibs logs ID`, `dibs queue`.
-Run `dibs agent-help` before your first job: it explains how to size a request."""
+Run `dibs agent-help` before your first job: it explains how to size a request.
+
+Lines starting with `dibs:` are messages to you from dibs, in a command's output or after a tool
+call. Read them, and don't filter them out of dibs's output."""
 
 # Added to the block by `dibs setup` where /tmp is a tmpfs: the fact, with no advice either way (#165).
 TMP_IN_RAM = "/tmp on this machine is stored in RAM (a tmpfs), not on disk."
@@ -29,6 +32,9 @@ AGENT_HELP = """\
 This machine runs several coding agents at once. Its GPUs, CPU cores and RAM are shared through
 dibs, a job queue: you say what a job needs and how long you expect it to take, and dibs runs it
 when those resources are free, so jobs never crash each other by running out of memory.
+
+Lines starting with `dibs:` are messages to you from dibs, in a command's output or after a tool
+call. Read them, and don't filter them out of dibs's output.
 
 ## When to use it
 

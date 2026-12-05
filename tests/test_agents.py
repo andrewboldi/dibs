@@ -127,6 +127,14 @@ def test_block_warns_about_guard():
     assert "stopped" in BLOCK and "dibs submit" in BLOCK and "dibs agent-help" in BLOCK
 
 
+def test_the_block_and_the_skill_say_dibs_lines_are_messages_for_the_agent():
+    # #336: agents piped dibs's output through tail, grep -v '^dibs: ' and /dev/null, and missed its messages.
+    said = ("Lines starting with `dibs:` are messages to you from dibs, in a command's output or after a tool "
+            "call. Read them, and don't filter them out of dibs's output.")
+    for text in (BLOCK, SKILL):
+        assert said in " ".join(text.split()), text[:40]
+
+
 def test_agent_help_covers_the_essentials():
     for phrase in ("dibs submit", "--vram", "--time", "dibs wait", "dibs queue", "dibs cancel",
                    "run_in_background", "CUDA context", "stopped"):  # fmt: skip

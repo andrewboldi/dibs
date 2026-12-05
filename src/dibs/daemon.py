@@ -52,7 +52,7 @@ from dibs.model import (
     vram_to_ask,
 )
 from dibs.paths import Paths, ensure_dirs, get_paths
-from dibs.planner import Plan, Queued, Running, plan
+from dibs.planner import OVERRUN_FRACTION, OVERRUN_MIN, Plan, Queued, Running, plan
 from dibs.store import Store
 from dibs import suspend as suspend_mod
 from dibs.suspend import Suspend
@@ -129,9 +129,11 @@ SLOW_PASS = 5.0  # seconds: a pass of the daemon's loop this long is logged (#19
 STUCK_PASS = 20.0  # seconds: a pass still running this long writes every thread's stack to daemon.log (#327)
 HOLDERS_EVERY = 10.0  # seconds: what holds RAM outside dibs is read this often (#164)
 ADVISE_RUNS = 5  # runs of a script it takes to say how it uses what it asks for (#169)
+OVER_ASK_RUNS = 3  # runs that finished well, the job's own too, that must agree it asked for far too much (#336)
+OVER_ASK_CPU_RAN = 120.0  # seconds: a shorter run says little about how many CPUs it keeps busy (#336)
 LONGEST_RUNS = 3  # earlier runs like a job it takes to expect an overrun as long as the longest (#227)
 SHOWS_RAM_AFTER = 60.0  # seconds: a run that failed or was cancelled sooner doesn't show what its command needs (#280)
-GROWN_TELL = 2.0  # a job holding more than this many times its RAM request has its session told (#251)
+GROWN_TELL = 1.0  # a job holding more than this many times its RAM request has its session told (#251, #336)
 WAIT_RECHECK = 5.0  # a long-polling wait re-checks its jobs at least this often
 LOG_MAX = 5 * 1024 * 1024
 
@@ -1273,6 +1275,7 @@ class Daemon:
         self.schedule()
         self._grow(now)  # after starting what can start: growth takes only RAM left unreserved
         self._tell_grown(now)
+        self._tell_overrun(now)
         for watch in (self._watch_outside_cpu, self._watch_load, self._watch_heat, self._watch_panes, self._watch_disk):  # only shown, after scheduling
             try:
                 watch(now)
@@ -1627,7 +1630,7 @@ class Daemon:
                      format_size(job.request.mem), into, format_size(job.ram_limit))  # fmt: skip
 
     def _tell_grown(self, now: float) -> None:
-        """Tell a job's session, once, when the job holds more than twice the RAM it asked for (#251).
+        """Tell a job's session, once, as soon as the job holds more RAM than it asked for (#251, #336).
         Growing (#155, #182, #228, #249) spared it the kill, whose reason said what --mem to ask, and its
         next run may find no room to grow. As request advice: once, at a command from the job's own
         folder (#221) or, half an hour on, from any (#306), at most once an hour per script."""
@@ -1643,10 +1646,52 @@ class Daemon:
                 continue
             self.store.set_meta(key, repr(now))
             ask = suggest_mem(max(held, job.peak_mem or 0))
+            # Told at the first sample past its request (#336), while it may still be growing: what it holds
+            # so far is a floor.
             message = (f"Job {job.id} ({job.name}) asked for {format_size(job.request.mem)} of RAM and holds "
-                       f"{format_size(held)}, grown into RAM the machine had free: --mem {format_size(ask)} would "
-                       "size its next run.")  # fmt: skip
+                       f"{format_size_against(held, job.request.mem)} so far, grown into RAM the machine had free: "
+                       f"--mem {format_size(ask)} or more would size its next run.")  # fmt: skip
             self._event("advice", {"session": job.session, "job": job.id, "message": message}, now)
+
+    def _tell_overrun(self, now: float) -> None:
+        """Tell a job's session, once, when the job runs past its estimate and a little more, the planner's "a
+        little longer" (#336): agents set their own estimates, and get better at them only if they hear. Time
+        asleep doesn't count. With how long its script's last runs that finished well took. At most once an
+        hour per script, so a sweep past its estimates gives one message; each job is looked at once."""
+        reached = []
+        for job in self.store.jobs([State.RUNNING]):
+            est = job.request.time
+            if job.overrun_told or job.started is None:
+                continue
+            ran, line = now - job.started - self._asleep(job), est + max(OVERRUN_FRACTION * est, OVERRUN_MIN)
+            if ran <= line:
+                continue
+            job.overrun_told = True
+            reached.append(job)
+            script = script_of(job.argv)
+            key = f"advised:{job.session}:overrun:{script or ' '.join(job.argv)}"
+            if now - float(self.store.get_meta(key) or -math.inf) < ADVISE_EVERY:
+                continue
+            self.store.set_meta(key, repr(now))
+            earlier = (self.store.earlier_runs_of_script(job.cwd, script, limit=ADVISE_RUNS) if script
+                       else self.store.earlier_runs(job.cwd, job.argv, limit=ADVISE_RUNS))  # fmt: skip
+            took = [r.ended - r.started - (r.asleep or 0.0) for r in earlier
+                    if r.state == State.DONE and r.started is not None and r.ended is not None]  # fmt: skip
+            message = (f"Job {job.id} ({job.title or job.name}) has run past its {format_duration(est)} estimate "
+                       f"({format_duration(ran)} so far)")  # fmt: skip
+            if took:
+                name = script_name(job.argv) or os.path.basename(job.argv[0])
+                runs = f"the last {len(took)} runs of {name}" if len(took) > 1 else f"the last run of {name}"
+                times = ", ".join(format_duration(t) for t in took)
+                if max(took) <= line:  # they kept to the estimate: this run is the odd one, and may be stuck
+                    message += (f", though {runs} that succeeded took {times}: check that it isn't stuck, and estimate "
+                                "closer next time if this run does more.")  # fmt: skip
+                else:
+                    message += f". {runs[0].upper()}{runs[1:]} that succeeded took {times}: estimate closer next time."
+            else:
+                message += ": estimate closer next time, so dibs can plan around it."
+            self._event("advice", {"session": job.session, "job": job.id, "message": message}, now)
+        self.store.update_jobs(reached)  # one commit, however many reached it on this tick (#318)
 
     def _spare(self, running: list[Job]) -> tuple[int, int]:
         """RAM the machine really has free beyond what dibs planned, and what must stay free: available
@@ -2663,6 +2708,45 @@ class Daemon:
         self.store.update_job(job)
         self._terminated.discard(job.id)
         self._notify(job)
+        if job.state == State.DONE:
+            self._advise_used(job, now)
+
+    def _advise_used(self, job: Job, now: float) -> None:
+        """Tell a job's session, when the job finished well, that it asked for far more RAM or CPUs than it and
+        its script's last runs used (#336): agents set their own requests, and trim them only if they hear.
+        RAM: each run peaked under half the request, and 1G or more under it. CPUs: of 2 or more asked for,
+        each run of 2 minutes or more kept under half of them busy. It takes OVER_ASK_RUNS runs that finished
+        well, this one too. Each kind at most once an hour per script."""
+        script = script_of(job.argv)
+        earlier = (self.store.earlier_runs_of_script(job.cwd, script, limit=ADVISE_RUNS) if script
+                   else self.store.earlier_runs(job.cwd, job.argv, limit=ADVISE_RUNS))  # fmt: skip
+        runs = [job, *(r for r in earlier if r.id != job.id and r.state == State.DONE
+                       and r.started is not None and r.ended is not None)][:ADVISE_RUNS]  # fmt: skip
+        if len(runs) < OVER_ASK_RUNS:
+            return
+        req, said = job.request, []
+        name = script_name(job.argv) or os.path.basename(job.argv[0])
+        # What it held in swap counts: its --mem holds that too (#257), and pages moved there under pressure
+        # aren't in its RAM peak.
+        peaks = [None if r.peak_mem is None else r.peak_mem + (r.peak_swap or 0) for r in runs]
+        if None not in peaks and max(peaks) < req.mem / 2 and req.mem - max(peaks) >= GiB:
+            said.append(("ram_over", f"Job {job.id} ({job.title or job.name}) peaked at {format_size(peaks[0])} of the "
+                         f"{format_size(req.mem)} RAM it asked for. The last {len(runs)} runs of {name} peaked at "
+                         f"{format_size(max(peaks))} at most: --mem {format_size(suggest_mem(max(peaks)))} would do."))  # fmt: skip
+        ran = [r.ended - r.started - (r.asleep or 0.0) for r in runs]
+        if req.cpus >= 2 and all(t >= OVER_ASK_CPU_RAN and r.cpu_seconds is not None for t, r in zip(ran, runs)):
+            cores = [r.cpu_seconds / t for t, r in zip(ran, runs)]
+            fewer = max(1, math.ceil(max(cores) * 1.25))
+            if max(cores) < req.cpus / 2 and fewer < req.cpus:  # a single thread on 2 CPUs: 2 is no advice
+                said.append(("cpu_over", f"Job {job.id} ({job.title or job.name}) kept {cores[0]:.1f} of the {req.cpus} CPUs "
+                             f"it asked for busy. The last {len(runs)} runs of {name} kept {max(cores):.1f} at most: "
+                             f"--cpus {fewer} would do."))  # fmt: skip
+        for kind, message in said:
+            key = f"advised:{job.session}:{kind}:{script or ' '.join(job.argv)}"
+            if now - float(self.store.get_meta(key) or -math.inf) < ADVISE_EVERY:
+                continue
+            self.store.set_meta(key, repr(now))
+            self._event("advice", {"session": job.session, "job": job.id, "message": message}, now)
 
     def _retry_with(self, job: Job, result: dict) -> tuple[Request, str, str] | None:
         """For a job that failed for a resource reason and may run again: the request to run it with,
