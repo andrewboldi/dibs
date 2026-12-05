@@ -52,7 +52,7 @@ from dibs.model import (
     vram_to_ask,
 )
 from dibs.paths import Paths, ensure_dirs, get_paths
-from dibs.planner import Plan, Queued, Running, plan
+from dibs.planner import OVERRUN_FRACTION, OVERRUN_MIN, Plan, Queued, Running, plan
 from dibs.store import Store
 from dibs import suspend as suspend_mod
 from dibs.suspend import Suspend
@@ -1273,6 +1273,7 @@ class Daemon:
         self.schedule()
         self._grow(now)  # after starting what can start: growth takes only RAM left unreserved
         self._tell_grown(now)
+        self._tell_overrun(now)
         for watch in (self._watch_outside_cpu, self._watch_load, self._watch_heat, self._watch_panes, self._watch_disk):  # only shown, after scheduling
             try:
                 watch(now)
@@ -1647,6 +1648,41 @@ class Daemon:
                        f"{format_size(held)}, grown into RAM the machine had free: --mem {format_size(ask)} would "
                        "size its next run.")  # fmt: skip
             self._event("advice", {"session": job.session, "job": job.id, "message": message}, now)
+
+    def _tell_overrun(self, now: float) -> None:
+        """Tell a job's session, once, when the job runs past its estimate and a little more, the planner's "a
+        little longer" (#336): agents set their own estimates, and get better at them only if they hear. Time
+        asleep doesn't count. With how long its script's last runs that finished well took. At most once an
+        hour per script, so a sweep past its estimates gives one message; each job is looked at once."""
+        reached = []
+        for job in self.store.jobs([State.RUNNING]):
+            est = job.request.time
+            if job.overrun_told or job.started is None:
+                continue
+            ran = now - job.started - self._asleep(job)
+            if ran <= est + max(OVERRUN_FRACTION * est, OVERRUN_MIN):
+                continue
+            job.overrun_told = True
+            reached.append(job)
+            script = script_of(job.argv)
+            key = f"advised:{job.session}:overrun:{script or ' '.join(job.argv)}"
+            if now - float(self.store.get_meta(key) or -math.inf) < ADVISE_EVERY:
+                continue
+            self.store.set_meta(key, repr(now))
+            earlier = (self.store.earlier_runs_of_script(job.cwd, script, limit=ADVISE_RUNS) if script
+                       else self.store.earlier_runs(job.cwd, job.argv, limit=ADVISE_RUNS))  # fmt: skip
+            took = [r.ended - r.started - (r.asleep or 0.0) for r in earlier
+                    if r.state == State.DONE and r.started is not None and r.ended is not None]  # fmt: skip
+            message = (f"Job {job.id} ({job.title or job.name}) has run past its {format_duration(est)} estimate "
+                       f"({format_duration(ran)} so far)")  # fmt: skip
+            if took:
+                name = script_name(job.argv) or os.path.basename(job.argv[0])
+                message += (f". The last {len(took)} runs of {name} took {', '.join(format_duration(t) for t in took)}: "
+                            "estimate closer next time.")  # fmt: skip
+            else:
+                message += ": estimate closer next time, so dibs can plan around it."
+            self._event("advice", {"session": job.session, "job": job.id, "message": message}, now)
+        self.store.update_jobs(reached)  # one commit, however many reached it on this tick (#318)
 
     def _spare(self, running: list[Job]) -> tuple[int, int]:
         """RAM the machine really has free beyond what dibs planned, and what must stay free: available

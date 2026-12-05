@@ -113,6 +113,7 @@ class Job:
     gpu_unasked_told: bool = False  # it asked for no GPU, held a little on one, and its session was told (#246)
     hard_limit: int | None = None  # its scope's RAM limit at launch, a step above its request while RAM was free (#249)
     grew_told: bool = False  # it held over twice its RAM request, and its session was told (#251)
+    overrun_told: bool = False  # it ran past its estimate and a little, and its session was told unless a sweep was (#336)
     peak_swap: int | None = None  # the most it held in swap, spilled past its RAM limit or moved there (#257)
     swap_stopped: bool = False  # dibs stopped it for thrashing at its limit, or for the swap it held (#257)
     title: str | None = None  # what it does, in plain words, for the person watching dibs top (#259)
