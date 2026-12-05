@@ -185,7 +185,10 @@ class Recorder:
     """Stands in for the daemon's Suspend: records what each look reports, and says which jobs are paused."""
 
     def __init__(self):
-        self.ticks, self.paused = [], set()
+        self.ticks, self.paused, self.asleep = [], set(), False
+
+    def sleeping(self):
+        return self.asleep
 
     def tick(self, gpu_pids):
         self.ticks.append(dict(gpu_pids))
@@ -355,3 +358,35 @@ def test_only_the_real_nvidia_backend_gets_a_suspend_watcher():
 
     assert daemon._suspend_for(gpu.SmiBackend.__new__(gpu.SmiBackend), use_systemd=True, paths=None) is None
     assert daemon._suspend_for(gpu.NoGpuBackend(), use_systemd=True, paths=None) is None
+
+
+def test_the_machine_counts_as_going_to_sleep_from_the_sleep_signal_to_the_wake(tmp_path):
+    s, _, _ = _carrier(tmp_path)
+    assert not s.sleeping()
+    s.on_line(SLEEP)
+    assert s.sleeping()
+    s.on_line(WAKE)
+    assert not s.sleeping()
+
+
+def test_dibs_doesnt_look_at_the_gpus_between_the_sleep_signal_and_the_wake(make_daemon):
+    # #329: at 7 of 8 sleeps on 12-04 and 12-05, the look at the GPUs' processes held the daemon's whole
+    # loop for over 20 s while the driver suspended the GPU.
+    from conftest import FakeBackend
+
+    class Counting(FakeBackend):
+        looks = 0
+
+        def processes(self):
+            self.looks += 1
+            return super().processes()
+
+    backend, rec = Counting(), Recorder()
+    d = make_daemon(backend=backend, suspend=rec)
+    rec.asleep = True
+    before = backend.looks  # the daemon looked once as it started
+    d._watch_gpus(d.clock())
+    assert backend.looks == before
+    rec.asleep = False
+    d._watch_gpus(d.clock())
+    assert backend.looks > before

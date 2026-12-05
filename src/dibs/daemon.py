@@ -2378,7 +2378,10 @@ class Daemon:
         return None
 
     def _watch_gpus(self, now: float) -> None:
-        """Hold jobs to their VRAM reservations, and run the guard on everything else."""
+        """Hold jobs to their VRAM reservations, and run the guard on everything else. Not while the machine is
+        going to sleep: the driver is suspending the GPUs, and a look would hold up every answer (#329)."""
+        if self.suspend is not None and self.suspend.sleeping():
+            return
         seen = self.backend.processes() if self.capacity.gpus else []
         managed = {g.index for g in self.capacity.gpus}
         graphics = []  # processes rendering through EGL or OpenGL: they count only toward job peaks (#173)
