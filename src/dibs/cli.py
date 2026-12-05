@@ -590,6 +590,7 @@ def cmd_setup(args, paths: Paths, _) -> int:
         service=not args.no_service,
         dibs_exe=exe,
         agent_files=agent_files,
+        mail_dir=paths.mail_dir,  # Claude Code's hook looks for each session's flag there (#333)
     )
     print("\n".join(lines))
     if not args.dry_run:

@@ -16,7 +16,7 @@ def snapshot(root):
 
 def setup(home, **kw):
     return agents.setup(home, path_env=kw.pop("path_env", ""), dry_run=kw.pop("dry_run", False),
-                        service=False, dibs_exe=EXE)  # fmt: skip
+                        service=False, dibs_exe=EXE, mail_dir=kw.pop("mail_dir", None))  # fmt: skip
 
 
 @pytest.fixture
@@ -442,3 +442,77 @@ def test_a_session_named_twice_takes_its_newest_name(tmp_path):
     new.write_text('{"sessionId": "aaaa-1", "name": "new name"}')
     os.utime(old, (1_000_000, 1_000_000))
     assert agents.session_names(tmp_path) == {"aaaa-1": "new name"}
+
+
+# The Claude Code hook that hands each session its dibs messages (#333).
+
+import json  # noqa: E402
+
+THEIRS = {"hooks": {"PostToolUse": [{"matcher": "Edit", "hooks": [{"type": "command", "command": "mine"}]}]},
+          "model": "opus"}  # fmt: skip
+
+
+def _settings(home):
+    return home / ".claude" / "settings.json"
+
+
+def _commands(home):
+    return [h["command"] for e in json.loads(_settings(home).read_text())["hooks"]["PostToolUse"] for h in e["hooks"]]
+
+
+def test_setup_adds_the_hook_and_keeps_the_users_own_hooks(home):
+    _settings(home).write_text(json.dumps(THEIRS, indent=4))
+    lines = setup(home, mail_dir=home / "mail")
+    mine, ours = _commands(home)
+    assert mine == "mine" and ours == agents.hook_command(home / "mail", EXE)
+    assert json.loads(_settings(home).read_text())["model"] == "opus"
+    assert any("added a hook" in line for line in lines), lines
+
+
+def test_setup_twice_adds_the_hook_once(home):
+    setup(home, mail_dir=home / "mail")
+    first = _settings(home).read_bytes()
+    lines = setup(home, mail_dir=home / "mail")
+    assert _settings(home).read_bytes() == first and any("already has the dibs hook" in line for line in lines), lines
+
+
+def test_undo_restores_settings_byte_for_byte_when_untouched(home):
+    _settings(home).write_text(json.dumps(THEIRS, indent=4))  # the user's own layout
+    before = snapshot(home)
+    setup(home, mail_dir=home / "mail")
+    agents.undo(home, service=False)
+    assert snapshot(home) == before
+
+
+def test_undo_after_the_users_own_edits_removes_only_dibs_hook(home):
+    _settings(home).write_text(json.dumps(THEIRS, indent=4))
+    setup(home, mail_dir=home / "mail")
+    edited = json.loads(_settings(home).read_text())
+    edited["theme"] = "dark"
+    _settings(home).write_text(json.dumps(edited))
+    agents.undo(home, service=False)
+    assert json.loads(_settings(home).read_text())["theme"] == "dark" and _commands(home) == ["mine"]
+
+
+def test_setup_leaves_a_settings_file_that_isnt_json_alone_and_says_so(home):
+    _settings(home).write_text("{ not json")
+    lines = setup(home, mail_dir=home / "mail")
+    assert _settings(home).read_text() == "{ not json" and any("isn't valid JSON" in line for line in lines), lines
+
+
+def test_the_hook_line_exits_0_at_once_without_a_flag_and_skips_subagents_calls(tmp_path):
+    mail, ran, fake = tmp_path / "mail", tmp_path / "ran", tmp_path / "fake-dibs"
+    mail.mkdir()
+    fake.write_text(f"#!/bin/sh\ncat > {ran}\n")
+    fake.chmod(0o755)
+    command = agents.hook_command(mail, str(fake))
+    env = {"PATH": os.environ["PATH"], "CLAUDE_CODE_SESSION_ID": "s1"}
+
+    def call(given):
+        return subprocess.run(["sh", "-c", command], input=json.dumps(given), env=env, capture_output=True,
+                              text=True, timeout=10).returncode  # fmt: skip
+
+    assert call({"session_id": "s1"}) == 0 and not ran.exists()  # no flag: nothing starts
+    (mail / "s1").touch()
+    assert call({"session_id": "s1", "agent_id": "a1"}) == 0 and not ran.exists()  # a subagent's call
+    assert call({"session_id": "s1"}) == 0 and json.loads(ran.read_text()) == {"session_id": "s1"}

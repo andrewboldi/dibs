@@ -8,9 +8,10 @@ files edited since.
 import json
 import os
 import pwd
+import shlex
 import shutil
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -145,6 +146,61 @@ KEEP_PANE = (
 )
 
 
+def hook_command(mail_dir: Path, dibs_exe: str) -> str:
+    """The shell line Claude Code runs after each tool call (#333). With no flag for the session, as on nearly
+    every call, it ends at once with status 0. With one, it skips a subagent's call before starting Python,
+    since a subagent's context ends with it, and otherwise hands the call's details to `dibs hook`."""
+    return (f'f={shlex.quote(str(mail_dir))}/"$CLAUDE_CODE_SESSION_ID"; '
+            'if [ -n "$CLAUDE_CODE_SESSION_ID" ] && [ -e "$f" ]; then i=$(cat); '
+            f"case \"$i\" in *'\"agent_id\"'*) ;; *) printf '%s' \"$i\" | {shlex.quote(dibs_exe)} hook;; esac; fi")  # fmt: skip
+
+
+def put_hook(text: str, command: str) -> str | None:
+    """Claude Code settings with dibs's PostToolUse hook added, after the user's own; the text as it was when the
+    hook is there; None when it isn't a JSON object, which setup leaves alone."""
+    try:
+        settings = json.loads(text or "{}")
+    except ValueError:
+        return None
+    hooks = settings.get("hooks", {}) if isinstance(settings, dict) else None
+    entries = hooks.get("PostToolUse", []) if isinstance(hooks, dict) else None
+    if not isinstance(entries, list):
+        return None
+    if any(isinstance(e, dict) and any(h.get("command") == command for h in e.get("hooks") or [] if isinstance(h, dict))
+           for e in entries):  # fmt: skip
+        return text
+    entries.append({"matcher": "*", "hooks": [{"type": "command", "command": command, "timeout": 5}]})
+    hooks["PostToolUse"] = entries
+    settings["hooks"] = hooks
+    return json.dumps(settings, indent=2) + "\n"
+
+
+def remove_hook(text: str, command: str) -> str:
+    """Claude Code settings without dibs's hook, keeping everything else, and dropping a PostToolUse or hooks
+    left empty; the text as it was if it isn't JSON."""
+    try:
+        settings = json.loads(text)
+    except ValueError:
+        return text
+    hooks = settings.get("hooks") if isinstance(settings, dict) else None
+    if not isinstance(hooks, dict) or not isinstance(hooks.get("PostToolUse"), list):
+        return text
+    kept = []
+    for entry in hooks["PostToolUse"]:
+        if isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
+            entry = {**entry, "hooks": [h for h in entry["hooks"] if not (isinstance(h, dict) and h.get("command") == command)]}
+            if not entry["hooks"]:
+                continue
+        kept.append(entry)
+    if kept:
+        hooks["PostToolUse"] = kept
+    else:
+        del hooks["PostToolUse"]
+    if not hooks:
+        del settings["hooks"]
+    return json.dumps(settings, indent=2) + "\n"
+
+
 def _pane_dropins(home: Path) -> list[Path]:
     return [home / ".config" / "systemd" / "user" / f"{prefix}.scope.d" / "50-dibs.conf" for prefix in PANE_SCOPES]
 
@@ -166,7 +222,9 @@ def _save_record(home: Path, record: dict) -> None:
     path.write_text(json.dumps(record, indent=2))
 
 
-def _write(path: Path, text: str, record: dict) -> None:
+def _write(path: Path, text: str, record: dict, strip: Callable[[str], str] = remove_block) -> None:
+    """Write a file setup changes, keeping in the record what undo needs. strip takes dibs's part out of a
+    version the user edited since: the instructions block, or the hook in Claude Code's settings (#333)."""
     missing = [p for p in [path.parent, *path.parent.parents] if not p.exists()]
     for folder in reversed(missing):
         folder.mkdir()
@@ -178,9 +236,9 @@ def _write(path: Path, text: str, record: dict) -> None:
         if edited and key in record["created"]:
             # The user has made this file theirs: from now on undo keeps it, minus the dibs block.
             record["created"].remove(key)
-            record["modified"][key] = remove_block(current)
+            record["modified"][key] = strip(current)
         elif edited and key in record["modified"]:
-            record["modified"][key] = remove_block(current)
+            record["modified"][key] = strip(current)
         elif key not in record["modified"] and key not in record["created"]:
             record["modified"][key] = current
     elif key not in record["created"]:
@@ -229,10 +287,12 @@ def _install_service(home: Path, dibs_exe: str, record: dict, lines: list[str]) 
 
 
 def setup(
-    home: Path, *, path_env: str, dry_run: bool, service: bool, dibs_exe: str, agent_files: Sequence[str] = ()
+    home: Path, *, path_env: str, dry_run: bool, service: bool, dibs_exe: str, agent_files: Sequence[str] = (),
+    mail_dir: Path | None = None,
 ) -> list[str]:
     """agent_files: more instructions files to write into, from the agent_files config setting
-    ("~/" is the home folder), for agent CLIs dibs doesn't know."""
+    ("~/" is the home folder), for agent CLIs dibs doesn't know. mail_dir: where the daemon flags sessions
+    with messages, for Claude Code's hook (#333); none, no hook."""
     record = _load_record(home)
     lines = []
     found = [t for t in targets(home, path_env) if t.detected]
@@ -256,6 +316,8 @@ def setup(
             lines.append(f"Claude Code: {'would write' if dry_run else 'wrote'} the dibs skill to {skill}")
             if not dry_run:
                 _write(skill, SKILL, record)
+        if mail_dir is not None:
+            _put_claude_hook(home, hook_command(mail_dir, dibs_exe), record, lines, dry_run)
     if dry_run:
         if service:
             lines.append(
@@ -270,6 +332,34 @@ def setup(
         finally:
             _save_record(home, record)
     return lines
+
+
+def _put_claude_hook(home: Path, command: str, record: dict, lines: list[str], dry_run: bool) -> None:
+    """Claude Code's hook that hands each session its dibs messages after its tool calls (#333)."""
+    settings = home / ".claude" / "settings.json"
+    old = settings.read_text() if settings.exists() else ""
+    new = put_hook(old, command)
+    if new is None:
+        lines.append(f"Claude Code: left {settings} alone: it isn't valid JSON, so dibs couldn't add its hook.")
+        return
+    if new == old:
+        lines.append(f"Claude Code: {settings} already has the dibs hook.")
+        return
+    lines.append(f"Claude Code: {'would add' if dry_run else 'added'} a hook to {settings} that hands each session "
+                 "its dibs messages after its tool calls.")  # fmt: skip
+    if not dry_run:
+        record["hook_command"] = command
+        record.setdefault("json", [])
+        if str(settings) not in record["json"]:
+            record["json"].append(str(settings))
+        _write(settings, new, record, strip=lambda text: remove_hook(text, command))
+
+
+def _strip_for(key: str, record: dict) -> Callable[[str], str]:
+    """What takes dibs's part out of a file the user edited since setup: the hook in Claude Code's settings
+    (#333), the instructions block anywhere else."""
+    command = record.get("hook_command") or ""
+    return (lambda text: remove_hook(text, command)) if key in record.get("json", []) else remove_block
 
 
 def undo(home: Path, *, service: bool) -> list[str]:
@@ -291,7 +381,7 @@ def undo(home: Path, *, service: bool) -> list[str]:
         if key in keep or not path.exists():
             continue
         current = path.read_text()
-        path.write_text(original if current == record["written"].get(key) else remove_block(current))
+        path.write_text(original if current == record["written"].get(key) else _strip_for(key, record)(current))
         lines.append(f"Restored {path}")
     for key in record.get("created", []):
         path = Path(key)
@@ -302,8 +392,8 @@ def undo(home: Path, *, service: bool) -> list[str]:
             path.unlink()
             lines.append(f"Removed {path}")
         else:
-            path.write_text(remove_block(current))
-            lines.append(f"Removed the dibs instructions from {path}, keeping your later edits")
+            path.write_text(_strip_for(key, record)(current))
+            lines.append(f"Removed what dibs added to {path}, keeping your later edits")
     kept_dirs = [d for d in record.get("dirs", []) if any(k.startswith(d + os.sep) for k in keep)]
     for key in reversed(record.get("dirs", [])):
         if key in kept_dirs:
