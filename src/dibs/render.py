@@ -547,9 +547,9 @@ def _bar(width: int, total: float, shares: list[tuple[float, str]], outside: flo
          to_scale: bool = False, rests: list[float] | None = None) -> list[tuple[str, str | None]]:  # fmt: skip
     """Jobs' shares in their colours, each followed by the rest of its reservation in a shade of its colour
     (rests, #331), then what programs outside dibs use in grey, in what the jobs left (#120), then what's
-    free. Each reservation gets a cell at least, so every job shows. Drawn to scale, as for what jobs hold
-    (#309), a job's cells end where the running total does, so the bar's length stays true and a job
-    holding a sliver may get no cell of its own."""
+    free. On the CPU and GPU meters each reservation gets a cell at least, so every job shows. Drawn to
+    scale, as on the RAM and swap meters (#309), a job's cells end where the running total does, so the
+    bar's length stays true and a job holding a sliver may get no cell of its own."""
     pieces, filled, held, ends = [], 0, 0.0, []
     for i, (amount, sgr) in enumerate(shares):
         last = None
@@ -698,8 +698,9 @@ def _reserved(job: dict) -> int:
 
 def _machine(snapshot: dict, width: int) -> list[_Line]:
     """The machine panel: a meter for CPU, RAM, swap and each GPU, and the load over the last minutes.
-    The CPU and GPU meters draw what jobs reserved; the RAM and swap meters what they hold (#309), since
-    dibs lends RAM jobs reserved but aren't using and the reservations can add up past the RAM."""
+    The CPU and GPU meters draw what jobs reserved. The RAM and swap meters draw what they hold (#309),
+    then the rest of each job's reservation or swap limit in a shade of its colour (#331), shrunk to fit
+    what's left, since dibs lends RAM jobs reserved but aren't using."""
     now, cap, guard = snapshot["now"], snapshot["capacity"], snapshot.get("guard", {})
     running = [j for j in snapshot["jobs"] if j["state"] == "running"]
     outside = snapshot.get("outside")  # what programs outside dibs use (#120); an older daemon sends none
@@ -740,11 +741,12 @@ def _machine(snapshot: dict, width: int) -> list[_Line]:
     lines = []
     for name, total, shares, fmt, used_away, verb, *more in rows:
         used = sum(a for a, _ in shares)
-        # The rest of each job's reservation (RAM) or swap limit (swap), in a shade of its colour (#331):
-        # shrunk to fit what's left when dibs has lent RAM jobs reserved, and then the meter's edge says so.
+        # The rest of each job's reservation (RAM) or swap limit (swap), in a shade of its colour (#331),
+        # shrunk to fit what's left. On the RAM meter that means dibs lent RAM jobs reserved, and the edge
+        # says so; swap limits are caps, which normally add up past the swap.
         rests, shrank = _fit([a for a, _ in shares], more[0], used_away, total) if more else (None, False)
         bar = _bar(meter, total, shares, used_away, to_scale=name in ("mem", "swap"), rests=rests)
-        edge = _WARN_SGR if shrank else _BORDER
+        edge = _WARN_SGR if shrank and name == "mem" else _BORDER
         line = _Line((f"{name:<6}", None), ("▕", _BORDER), *bar, ("▏", edge), (f"  {fmt(used)}/{fmt(total)}", None))
         notes = [f"{fmt(used_away)} {verb}"] if used_away else []
         if notes:

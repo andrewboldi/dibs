@@ -1,7 +1,8 @@
-"""dibs top's RAM meter draws what each running job holds now, with what the jobs reserved in its text,
-and a swap meter draws each job's swap and the swap used outside dibs (#309). dibs lends RAM jobs
-reserved but aren't using (#86, #148), so reservations add up past the machine's RAM: the meter read
-32G/30.6G, its bar full, while the jobs held 16G and about 10G was free."""
+"""dibs top's RAM meter draws what each running job holds now, then the rest of its reservation in a
+shade of its colour (#331), and a swap meter draws each job's swap, the rest of its swap limit, and the
+swap used outside dibs (#309). dibs lends RAM jobs reserved but aren't using (#86, #148), so
+reservations add up past the machine's RAM: the meter read 32G/30.6G, its bar full, while the jobs held
+16G and about 10G was free."""
 
 import pytest
 from conftest import run_until
@@ -173,3 +174,12 @@ def test_top_is_told_each_running_jobs_swap_limit(make_daemon, tmp_path):
     assert swap_limit(replace(job(d, j), request=replace(job(d, j).request, exclusive=True))) == 0
     d.cancel([j])
     run_until(d, lambda: finished(d, j))
+
+
+def test_swap_limits_adding_up_past_the_swap_shrink_without_a_warning(snapshot):
+    # Swap limits are caps, which normally add up past the swap: nothing is lent, so nothing to warn of.
+    swap = {"total": 24 * GiB, "outside": int(6.3 * GiB)}
+    snap = _machine(snapshot, [(2 * GiB, GiB, 250 * MiB, 2 * GiB)] * 12, swap=swap)  # 24G of limits
+    held, rest, gaps, grey, free, width = _cells(meters(lines_of(snap))["swap"])
+    assert free == 0 and held + rest + gaps + grey == width
+    assert f"\x1b[{_WARN_SGR}m▏" not in _coloured_row(snap, "swap")
