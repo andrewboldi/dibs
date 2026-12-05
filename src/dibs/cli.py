@@ -173,6 +173,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("agent-help", help="the full instructions for agents")
 
+    sub.add_parser("hook", help="for Claude Code's hook: hand this session dibs's messages (dibs setup installs it)")
     d = sub.add_parser("daemon", help="start, stop or check the background scheduler")
     d.add_argument("action", choices=["start", "stop", "restart", "status", "run"])
     return parser
@@ -543,6 +544,30 @@ def cmd_top(args, paths: Paths, _) -> int:
         sys.stdout.flush()
 
 
+HOOK_TIMEOUT = 2.0  # seconds dibs hook waits for the daemon: a tool call never waits longer on dibs (#333)
+
+
+def cmd_hook(args, paths: Paths, _) -> int:
+    """For Claude Code's PostToolUse hook, which runs it when the session has a flag (#333): the session's
+    messages as context for its main agent, from the hook's input on stdin. Nothing on a subagent's call,
+    whose context ends with it, so the messages wait for the main agent's next call. It never starts or
+    restarts the daemon, waits at most HOOK_TIMEOUT, prints nothing on stderr, and always exits 0."""
+    try:
+        given = json.loads(sys.stdin.read() or "{}")
+        if not isinstance(given, dict) or given.get("agent_id"):
+            return 0
+        session = given.get("session_id") or os.environ.get("CLAUDE_CODE_SESSION_ID")
+        if not session:
+            return 0
+        reply = dc._request(paths.socket, {"op": "hook", "build": build_id(), "session": str(session)}, HOOK_TIMEOUT)
+        lines = _notice_lines(reply.get("notices") or [], once=True) if reply.get("ok") else []
+    except Exception:  # whatever went wrong, the tool call goes on as if dibs weren't there
+        return 0
+    if lines:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "\n".join(lines)}}))
+    return 0
+
+
 def cmd_setup(args, paths: Paths, _) -> int:
     from dibs import agents
 
@@ -565,6 +590,7 @@ def cmd_setup(args, paths: Paths, _) -> int:
         service=not args.no_service,
         dibs_exe=exe,
         agent_files=agent_files,
+        mail_dir=paths.mail_dir,  # Claude Code's hook looks for each session's flag there (#333)
     )
     print("\n".join(lines))
     if not args.dry_run:
@@ -662,6 +688,7 @@ HANDLERS = {
     "info": cmd_info,
     "top": cmd_top,
     "setup": cmd_setup,
+    "hook": cmd_hook,
     "agent-help": cmd_agent_help,
     "daemon": cmd_daemon,
 }
@@ -702,24 +729,34 @@ def _tell(paths, seen: list[int] | None = None, failures: bool = True, at_submit
         ).get("notices", [])
     except (dc.DibsError, OSError):
         return  # the command itself will say what's wrong
+    for line in _notice_lines(notices, failures):
+        print(line, file=sys.stderr)
+
+
+def _notice_lines(notices: list[dict], failures: bool = True, once: bool = False) -> list[str]:
+    """What a session is told, a `dibs:` line (or block) each: its newest failed jobs, the rest counted
+    (#176, #206), what the guard stopped (#135), and advice (#169). once: through Claude Code's hook, which
+    tells a failure once (#333)."""
+    lines = []
     failed = sorted((n for n in notices if n.get("kind") == "failed"), key=lambda n: n["time"])
     shown = {id(n) for n in failed[-FAILED_SHOWN:]}  # the newest few; agents filter lines they see each time (#206)
     for notice in notices:
         if notice.get("kind") == "failed":
             if failures and id(notice) in shown:
-                print(f"dibs: {render.failed_notice(notice)}", file=sys.stderr)
+                lines.append(f"dibs: {render.failed_notice(notice, once)}")
             continue
         if notice.get("kind") in ("advice", "disk", "disk_writer", "gpu_unasked"):  # #169, #211, #246: they say it all
-            print(f"dibs: {notice['message']}", file=sys.stderr)
+            lines.append(f"dibs: {notice['message']}")
             continue
         when = time.strftime("%H:%M", time.localtime(notice["time"]))
         what = {"heavy": "a program in your terminal kept many cores busy outside dibs",
                 "idle_gpu": "a job of yours holds GPU memory with the GPU idle"}.get(notice.get("kind") or "",
                                                                                      "the guard stopped a program of yours")  # fmt: skip
-        print(f"dibs: at {when}, {what}:\n{notice['message']}\n", file=sys.stderr)
+        lines.append(f"dibs: at {when}, {what}:\n{notice['message']}\n")
     if failures and len(failed) > FAILED_SHOWN:
         more = len(failed) - FAILED_SHOWN
-        print(f"dibs: and {more} more of your jobs failed in the last hour: dibs queue --all lists them", file=sys.stderr)
+        lines.append(f"dibs: and {more} more of your jobs failed in the last hour: dibs queue --all lists them")
+    return lines
 
 
 def main(argv: list[str] | None = None) -> int:

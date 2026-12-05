@@ -32,6 +32,11 @@ class Paths:
     def job_dir(self, job_id: int) -> Path:
         return self.jobs_dir / str(job_id)
 
+    @property
+    def mail_dir(self) -> Path:
+        """A flag for each session with messages waiting, which its Claude Code hook looks for (#333)."""
+        return self.state_dir / "mail"
+
 
 def _runtime_dir(env: Mapping[str, str]) -> Path | None:
     """XDG_RUNTIME_DIR, or systemd's /run/user/UID when it isn't set (cron, some ssh logins), so a
