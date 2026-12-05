@@ -30,8 +30,12 @@ estimate is assumed to need another 10% of it (at least a minute), and nothing i
 running long: the estimate only orders the queue. `dibs top` draws it live, in a panel per agent:
 its running jobs, then its waiting jobs' bars on a timeline that every panel shares. Its meters
 show, for CPU and each GPU, what jobs reserved (in their colours), what programs outside dibs use
-(grey) and what's free; for RAM and swap, what each job holds now, so that RAM dibs lent out (below)
-doesn't fill the bar, with what the jobs reserved beside the RAM meter (#309). Its load row shows the
+(grey) and what's free. For RAM and swap, each job's segment is what it holds now (`█`), then, in a
+shade of its colour (`▓`), the rest of its reservation on the RAM meter, or of its swap limit on the
+swap meter: half its RAM request, none for an `--exclusive` job (#309, #331). Programs outside dibs are
+grey (`▒`), and free space is light (`░`). dibs lends RAM jobs reserved but aren't using (below), so
+reservations can add up past the RAM. When they do, what's in use stays to scale, the shaded parts
+shrink to fit what's left, and the meter's right edge turns the warning colour. Its load row shows the
 machine's busy cores over the last 10 minutes. RAM in use outside dibs is never handed out; CPU busy outside dibs is
 only shown, since dibs still starts a job on cores another program keeps busy: the job's threads
 then come first on them (#152).
