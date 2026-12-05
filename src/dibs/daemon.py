@@ -1646,9 +1646,11 @@ class Daemon:
                 continue
             self.store.set_meta(key, repr(now))
             ask = suggest_mem(max(held, job.peak_mem or 0))
+            # Told at the first sample past its request (#336), while it may still be growing: what it holds
+            # so far is a floor.
             message = (f"Job {job.id} ({job.name}) asked for {format_size(job.request.mem)} of RAM and holds "
-                       f"{format_size(held)}, grown into RAM the machine had free: --mem {format_size(ask)} would "
-                       "size its next run.")  # fmt: skip
+                       f"{format_size_against(held, job.request.mem)} so far, grown into RAM the machine had free: "
+                       f"--mem {format_size(ask)} or more would size its next run.")  # fmt: skip
             self._event("advice", {"session": job.session, "job": job.id, "message": message}, now)
 
     def _tell_overrun(self, now: float) -> None:
@@ -1661,8 +1663,8 @@ class Daemon:
             est = job.request.time
             if job.overrun_told or job.started is None:
                 continue
-            ran = now - job.started - self._asleep(job)
-            if ran <= est + max(OVERRUN_FRACTION * est, OVERRUN_MIN):
+            ran, line = now - job.started - self._asleep(job), est + max(OVERRUN_FRACTION * est, OVERRUN_MIN)
+            if ran <= line:
                 continue
             job.overrun_told = True
             reached.append(job)
@@ -1679,8 +1681,13 @@ class Daemon:
                        f"({format_duration(ran)} so far)")  # fmt: skip
             if took:
                 name = script_name(job.argv) or os.path.basename(job.argv[0])
-                message += (f". The last {len(took)} runs of {name} took {', '.join(format_duration(t) for t in took)}: "
-                            "estimate closer next time.")  # fmt: skip
+                runs = f"the last {len(took)} runs of {name}" if len(took) > 1 else f"the last run of {name}"
+                times = ", ".join(format_duration(t) for t in took)
+                if max(took) <= line:  # they kept to the estimate: this run is the odd one, and may be stuck
+                    message += (f", though {runs} that succeeded took {times}: check that it isn't stuck, and estimate "
+                                "closer next time if this run does more.")  # fmt: skip
+                else:
+                    message += f". {runs[0].upper()}{runs[1:]} that succeeded took {times}: estimate closer next time."
             else:
                 message += ": estimate closer next time, so dibs can plan around it."
             self._event("advice", {"session": job.session, "job": job.id, "message": message}, now)
@@ -2719,18 +2726,21 @@ class Daemon:
             return
         req, said = job.request, []
         name = script_name(job.argv) or os.path.basename(job.argv[0])
-        peaks = [r.peak_mem for r in runs]
+        # What it held in swap counts: its --mem holds that too (#257), and pages moved there under pressure
+        # aren't in its RAM peak.
+        peaks = [None if r.peak_mem is None else r.peak_mem + (r.peak_swap or 0) for r in runs]
         if None not in peaks and max(peaks) < req.mem / 2 and req.mem - max(peaks) >= GiB:
-            said.append(("ram_over", f"Job {job.id} ({job.title or job.name}) peaked at {format_size(job.peak_mem)} of the "
+            said.append(("ram_over", f"Job {job.id} ({job.title or job.name}) peaked at {format_size(peaks[0])} of the "
                          f"{format_size(req.mem)} RAM it asked for. The last {len(runs)} runs of {name} peaked at "
                          f"{format_size(max(peaks))} at most: --mem {format_size(suggest_mem(max(peaks)))} would do."))  # fmt: skip
         ran = [r.ended - r.started - (r.asleep or 0.0) for r in runs]
         if req.cpus >= 2 and all(t >= OVER_ASK_CPU_RAN and r.cpu_seconds is not None for t, r in zip(ran, runs)):
             cores = [r.cpu_seconds / t for t, r in zip(ran, runs)]
-            if max(cores) < req.cpus / 2:
+            fewer = max(1, math.ceil(max(cores) * 1.25))
+            if max(cores) < req.cpus / 2 and fewer < req.cpus:  # a single thread on 2 CPUs: 2 is no advice
                 said.append(("cpu_over", f"Job {job.id} ({job.title or job.name}) kept {cores[0]:.1f} of the {req.cpus} CPUs "
                              f"it asked for busy. The last {len(runs)} runs of {name} kept {max(cores):.1f} at most: "
-                             f"--cpus {max(1, math.ceil(max(cores) * 1.25))} would do."))  # fmt: skip
+                             f"--cpus {fewer} would do."))  # fmt: skip
         for kind, message in said:
             key = f"advised:{job.session}:{kind}:{script or ' '.join(job.argv)}"
             if now - float(self.store.get_meta(key) or -math.inf) < ADVISE_EVERY:

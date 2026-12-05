@@ -24,8 +24,8 @@ def _blocked(make_daemon, tmp_path):
     return d, now
 
 
-def _run(peak=400 * MiB, cores=None, ran=600.0, state=State.DONE):
-    return {"peak": peak, "cores": cores, "ran": ran, "state": state}
+def _run(peak=400 * MiB, cores=None, ran=600.0, state=State.DONE, swap=None):
+    return {"peak": peak, "cores": cores, "ran": ran, "state": state, "swap": swap}
 
 
 def _ran(d, tmp_path, runs, *, mem=int(1.5 * GiB), cpus=1, script="run.sh", session="s1"):
@@ -36,7 +36,8 @@ def _ran(d, tmp_path, runs, *, mem=int(1.5 * GiB), cpus=1, script="run.sh", sess
         j = job(d, submit(d, tmp_path, ["bash", str(path)], mem=mem, cpus=cpus, session=session, time_=600.0))
         j.state, j.ended = r["state"], d.clock() - 7200 + 10 * j.id
         j.started, j.exit_code = j.ended - r["ran"], 0 if r["state"] == State.DONE else 1
-        j.peak_mem, j.cpu_seconds = r["peak"], (r["cores"] * r["ran"] if r["cores"] is not None else None)
+        j.peak_mem, j.peak_swap = r["peak"], r["swap"]
+        j.cpu_seconds = r["cores"] * r["ran"] if r["cores"] is not None else None
         d.store.update_job(j)
     return j
 
@@ -70,6 +71,29 @@ def test_ram_advice_needs_three_runs_that_finished_well_and_agree(make_daemon, t
     for script, runs in cases.items():
         d._advise_used(_ran(d, tmp_path, runs, script=script), now[0])
         assert _advice(d) == [], script
+
+
+def test_what_a_job_held_in_swap_counts_as_what_it_used(make_daemon, tmp_path):
+    # Review of #336: pages moved to swap aren't in its RAM peak, and its --mem holds them too (#257).
+    d, now = _blocked(make_daemon, tmp_path)
+    d._advise_used(_ran(d, tmp_path, [_run(swap=GiB), _run(), _run()], script="swapped.sh"), now[0])
+    assert _advice(d) == []
+    last = _ran(d, tmp_path, [_run(), _run(), _run(swap=200 * MiB)], mem=2 * GiB)
+    d._advise_used(last, now[0])
+    (told,) = _advice(d)
+    assert told["message"] == (f"Job {last.id} (run.sh) peaked at 600M of the 2G RAM it asked for. The last 3 runs "
+                               "of run.sh peaked at 600M at most: --mem 768M would do."), told["message"]
+
+
+def test_a_job_of_two_cpus_is_told_only_when_one_would_do(make_daemon, tmp_path):
+    # Review of #336: a single-threaded program keeps about one of two CPUs busy, and "--cpus 2" is no advice.
+    d, now = _blocked(make_daemon, tmp_path)
+    d._advise_used(_ran(d, tmp_path, [_run(cores=0.9)] * 3, cpus=2, mem=GiB, script="single.sh"), now[0])
+    assert _advice(d) == []
+    last = _ran(d, tmp_path, [_run(cores=0.6)] * 3, cpus=2, mem=GiB)
+    d._advise_used(last, now[0])
+    (told,) = _advice(d)
+    assert told["message"].endswith("kept 0.6 at most: --cpus 1 would do."), told["message"]
 
 
 def test_a_job_that_kept_few_of_its_cpus_busy_is_told_what_would_do(make_daemon, tmp_path):

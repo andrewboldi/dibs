@@ -4,6 +4,7 @@ agents set their own estimates and get better at them only if they hear. On 12-0
 
 import time
 
+import pytest
 from conftest import capacity, run_until
 from test_daemon import job, submit
 from test_line_writes import _syncs
@@ -72,7 +73,27 @@ def test_the_message_gives_the_last_runs_times(make_daemon, tmp_path):
     now[0] = job(d, j).started + 400
     d._tell_overrun(now[0])
     (told,) = _advice(d)
-    assert told["message"].endswith("The last 2 runs of run.sh took 25m, 22m: estimate closer next time."), told["message"]
+    assert told["message"].endswith(
+        "(6m so far). The last 2 runs of run.sh that succeeded took 25m, 22m: estimate closer next time."), told["message"]
+    _stop(d, j)
+
+
+@pytest.mark.parametrize("earlier, said", [
+    ((4, 5), "the last 2 runs of run.sh that succeeded took 5m, 4m"),
+    ((5,), "the last run of run.sh that succeeded took 5m"),
+])  # fmt: skip
+def test_a_run_far_past_an_estimate_its_last_runs_kept_to_may_be_stuck(make_daemon, tmp_path, earlier, said):
+    # Review of #336: runs that kept to the estimate don't show it was low; this run is the odd one.
+    d, now, _ = _clocked(make_daemon)
+    script = _script(tmp_path)
+    j = _start(d, tmp_path, script, 300.0)
+    for k, minutes in enumerate(earlier):
+        _earlier_run(d, tmp_path, script, minutes, now[0] - 3600 + 60 * k)
+    now[0] = job(d, j).started + 3600
+    d._tell_overrun(now[0])
+    (told,) = _advice(d)
+    assert told["message"] == (f"Job {j} (run.sh) has run past its 5m estimate (1h so far), though {said}: check "
+                               "that it isn't stuck, and estimate closer next time if this run does more."), told["message"]
     _stop(d, j)
 
 

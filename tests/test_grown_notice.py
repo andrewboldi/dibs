@@ -7,7 +7,7 @@ import time
 from conftest import run_until
 from test_daemon import PY, finished, job, submit
 
-from dibs.units import GiB
+from dibs.units import GiB, MiB
 
 WAIT = "import os, time\nwhile not os.path.exists({!r}): time.sleep(0.02)"
 
@@ -31,10 +31,22 @@ def test_a_job_holding_more_than_its_request_is_told_once_with_the_mem_to_ask(ma
     d._held = {j: int(2.9 * GiB)}
     d._tell_grown(d.clock())
     (told,) = _advice(d, cwd=str(tmp_path))
-    assert f"Job {j} (sweep) asked for 2.4G of RAM and holds 2.9G" in told
-    assert "--mem 3G would size its next run" in told  # its peak, with no margin (#257)
+    assert f"Job {j} (sweep) asked for 2.4G of RAM and holds 2.9G so far" in told
+    assert "--mem 3G or more would size its next run" in told  # its peak so far, with no margin (#257)
     d._tell_grown(d.clock())
     assert _advice(d, cwd=str(tmp_path)) == []  # once
+    go.touch()
+    run_until(d, lambda: finished(d, j))
+
+
+def test_a_job_just_past_its_request_is_told_what_it_holds_so_far(make_daemon, tmp_path):
+    # Review of #336: told at the first sample past its request, as it grows: what it holds is a floor, and
+    # rounding mustn't print it as what it asked for.
+    d, j, go = _running(make_daemon, tmp_path, 4 * GiB)
+    d._held = {j: 4 * GiB + MiB}
+    d._tell_grown(d.clock())
+    (told,) = _advice(d, cwd=str(tmp_path))
+    assert f"asked for 4G of RAM and holds 4097M so far" in told and "--mem 4.5G or more would size" in told, told
     go.touch()
     run_until(d, lambda: finished(d, j))
 
