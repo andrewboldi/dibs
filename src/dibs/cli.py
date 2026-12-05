@@ -560,7 +560,7 @@ def cmd_hook(args, paths: Paths, _) -> int:
         if not session:
             return 0
         reply = dc._request(paths.socket, {"op": "hook", "build": build_id(), "session": str(session)}, HOOK_TIMEOUT)
-        lines = _notice_lines(reply.get("notices") or []) if reply.get("ok") else []
+        lines = _notice_lines(reply.get("notices") or [], once=True) if reply.get("ok") else []
     except Exception:  # whatever went wrong, the tool call goes on as if dibs weren't there
         return 0
     if lines:
@@ -733,16 +733,17 @@ def _tell(paths, seen: list[int] | None = None, failures: bool = True, at_submit
         print(line, file=sys.stderr)
 
 
-def _notice_lines(notices: list[dict], failures: bool = True) -> list[str]:
+def _notice_lines(notices: list[dict], failures: bool = True, once: bool = False) -> list[str]:
     """What a session is told, a `dibs:` line (or block) each: its newest failed jobs, the rest counted
-    (#176, #206), what the guard stopped (#135), and advice (#169)."""
+    (#176, #206), what the guard stopped (#135), and advice (#169). once: through Claude Code's hook, which
+    tells a failure once (#333)."""
     lines = []
     failed = sorted((n for n in notices if n.get("kind") == "failed"), key=lambda n: n["time"])
     shown = {id(n) for n in failed[-FAILED_SHOWN:]}  # the newest few; agents filter lines they see each time (#206)
     for notice in notices:
         if notice.get("kind") == "failed":
             if failures and id(notice) in shown:
-                lines.append(f"dibs: {render.failed_notice(notice)}")
+                lines.append(f"dibs: {render.failed_notice(notice, once)}")
             continue
         if notice.get("kind") in ("advice", "disk", "disk_writer", "gpu_unasked"):  # #169, #211, #246: they say it all
             lines.append(f"dibs: {notice['message']}")

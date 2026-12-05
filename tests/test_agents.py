@@ -516,3 +516,29 @@ def test_the_hook_line_exits_0_at_once_without_a_flag_and_skips_subagents_calls(
     (mail / "s1").touch()
     assert call({"session_id": "s1", "agent_id": "a1"}) == 0 and not ran.exists()  # a subagent's call
     assert call({"session_id": "s1"}) == 0 and json.loads(ran.read_text()) == {"session_id": "s1"}
+
+
+def test_a_hook_for_dibs_run_as_a_python_module_runs_it(tmp_path):
+    # Review of #333: setup with no dibs on PATH gives "<python> -m dibs", which the hook ran as one word.
+    mail, ran, fake = tmp_path / "mail", tmp_path / "ran", tmp_path / "fake-python"
+    mail.mkdir()
+    (mail / "s1").touch()
+    fake.write_text(f'#!/bin/sh\necho "$@" > {ran}\n')
+    fake.chmod(0o755)
+    command = agents.hook_command(mail, f"{fake} -m dibs")
+    env = {"PATH": os.environ["PATH"], "CLAUDE_CODE_SESSION_ID": "s1"}
+    done = subprocess.run(["sh", "-c", command], input="{}", env=env, capture_output=True, text=True, timeout=10)
+    assert done.returncode == 0 and ran.read_text().split() == ["-m", "dibs", "hook"], (done.stderr, command)
+
+
+def test_setup_again_with_another_dibs_replaces_its_hook_and_undo_removes_it(home):
+    # Review of #333: a hook from an earlier setup, with another dibs, stayed beside the new one, and after undo.
+    _settings(home).write_text(json.dumps(THEIRS, indent=4))
+    agents.setup(home, path_env="", dry_run=False, service=False, dibs_exe="/old/dibs", mail_dir=home / "mail")
+    edited = json.loads(_settings(home).read_text())
+    edited["theme"] = "dark"
+    _settings(home).write_text(json.dumps(edited))
+    setup(home, mail_dir=home / "mail")
+    assert _commands(home) == ["mine", agents.hook_command(home / "mail", EXE)]
+    agents.undo(home, service=False)
+    assert _commands(home) == ["mine"] and json.loads(_settings(home).read_text())["theme"] == "dark"

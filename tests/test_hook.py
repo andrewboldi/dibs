@@ -128,3 +128,59 @@ def test_dibs_hook_against_a_daemon_of_another_build_says_nothing_and_restarts_n
     paths = get_paths({"DIBS_HOME": str(tmp_path / "home"), "HOME": str(tmp_path)})
     assert cli.cmd_hook(None, paths, []) == 0
     assert capsys.readouterr() == ("", "")
+
+
+# Found in review (#333).
+
+import socket  # noqa: E402
+import threading  # noqa: E402
+
+
+def test_a_hook_that_gave_up_waiting_leaves_its_messages_for_the_next_call(make_daemon, tmp_path):
+    # A daemon busy past dibs hook's 2 s took the messages anyway, and its answer went to a closed socket.
+    from test_server import answers, call, serve_in_thread, wait_for
+
+    from dibs import build_id
+
+    d = make_daemon()
+    j = _failed_job(d, tmp_path)
+    busy, holding, real_tick = threading.Event(), threading.Event(), d.tick
+
+    def tick():
+        if busy.is_set():
+            busy.clear()
+            holding.set()
+            time.sleep(1.0)  # a pass that holds the loop
+        real_tick()
+
+    d.tick = tick
+    thread = serve_in_thread(d)
+    busy.set()
+    assert holding.wait(10)
+    with socket.socket(socket.AF_UNIX) as s:  # dibs hook, which gives up before the daemon answers
+        s.connect(str(d.paths.socket))
+        s.sendall(json.dumps({"op": "hook", "build": build_id(), "session": "s1"}).encode() + b"\n")
+    wait_for(lambda: answers(d.paths.socket))
+    told = call(d.paths.socket, "hook", session="s1")["notices"]
+    assert [(n["kind"], n["job"]) for n in told] == [("failed", j)]
+    call(d.paths.socket, "shutdown")
+    thread.join(5)
+
+
+def test_with_the_hook_gone_a_command_from_any_folder_takes_every_message(make_daemon, tmp_path):
+    # A command from one folder took nothing of another's, and still cleared the wait: the message stuck.
+    now = [time.time()]
+    d = make_daemon(clock=lambda: now[0])
+    a, b = _trees(tmp_path)
+    d.hook("s1", now[0])
+    j = _failed_job(d, a)
+    now[0] = time.time() + 1
+    assert d.notices("s1", now[0], cwd=str(a))["notices"] == []  # the hook's to give, for half an hour
+    now[0] += 1801
+    assert [(n["kind"], n["job"]) for n in d.notices("s1", now[0], cwd=str(b))["notices"]] == [("failed", j)]
+
+
+def test_the_hook_tells_a_failure_once_without_saying_it_repeats(dibs, dibs_env, tmp_path):
+    j = _a_failure(dibs)
+    told = json.loads(_hook(dibs_env, {"session_id": "s1"}, tmp_path).stdout)["hookSpecificOutput"]["additionalContext"]
+    assert f"dibs: job {j} failed" in told and "Told at each dibs command" not in told, told

@@ -391,9 +391,10 @@ def _cpu_use(job: dict, now: float) -> str:
     return f"CPU {job['cpu_seconds'] / ran:.1f} of {job['request']['cpus']}"
 
 
-def failed_notice(notice: dict) -> str:
-    """A job of the session's that failed, told at each of its dibs commands until it looks (#176). By
-    number only: loops count dibs queue's lines that match a job's name, a session or a state."""
+def failed_notice(notice: dict, once: bool = False) -> str:
+    """A job of the session's that failed, told at each of its dibs commands until it looks (#176), or once,
+    through Claude Code's hook (#333). By number only: loops count dibs queue's lines that match a job's
+    name, a session or a state."""
     when = time.strftime("%H:%M", time.localtime(notice["time"]))
     line = f"job {notice['job']} failed at {when}"
     if notice.get("ran") is not None:
@@ -402,7 +403,7 @@ def failed_notice(notice: dict) -> str:
         line += f", exit {notice['exit_code']}"
     if notice.get("reason"):
         line += f": {notice['reason']}"
-    return line + ". (Told at each dibs command for an hour, until dibs show, wait or logs looks at it.)"
+    return line + ("." if once else ". (Told at each dibs command for an hour, until dibs show, wait or logs looks at it.)")
 
 
 def render_info(info: dict) -> str:

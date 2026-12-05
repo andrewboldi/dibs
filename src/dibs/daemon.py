@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import statistics
 import subprocess
 import sys
@@ -244,6 +245,21 @@ def _sleep_lost_message(job: Job, since_wake: float) -> str:
             f"{format_size(job.gpu_idle_held or 0)} of GPU memory. GPU work running when this machine suspends "
             "doesn't come back. Check its output: if it has stopped, cancel it and resubmit it, from a checkpoint if "
             "it has one. dibs doesn't stop it.")  # fmt: skip
+
+
+def _peer_closed(writer: asyncio.StreamWriter) -> bool:
+    """Whether the client at the other end has hung up, as dibs hook does after waiting its 2 s while the
+    daemon was busy (#333): a peek that finds the end of the stream rather than nothing yet."""
+    sock = writer.get_extra_info("socket")
+    if sock is None:
+        return False
+    try:
+        with socket.socket(fileno=os.dup(sock.fileno())) as peek:
+            return peek.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+    except BlockingIOError:
+        return False
+    except OSError:
+        return True
 
 
 def _suspend_for(backend: GpuBackend, use_systemd: bool, paths: Paths) -> Suspend | None:
@@ -882,6 +898,8 @@ class Daemon:
                     except ValueError:
                         response = {"ok": False, "code": "bad_request", "error": "requests are JSON lines"}
                     else:
+                        if request.get("op") == "hook" and _peer_closed(writer):
+                            break  # its client gave up waiting: taking its messages now would lose them (#333)
                         response = await self.handle(request)
                     writer.write(json.dumps(response).encode() + b"\n")
                     await writer.drain()
@@ -1660,18 +1678,17 @@ class Daemon:
         if place is not None:
             self._place_seen[(session, place)] = now
         disk = [{"time": now, "message": self._disk_line, "kind": "disk"}] if self._disk_line else []  # #211
-        if self._hooked(session, now):  # its Claude Code hook takes the rest (#333)
-            return {"ok": True, "notices": disk}
-        self.store.delete_meta([f"mailed:{session}"])
+        if self.store.get_meta(f"hooked:{session}") is not None:  # its Claude Code hook takes the rest (#333)
+            mailed = self.store.get_meta(f"mailed:{session}")
+            if mailed is None or now - float(mailed) < HOOK_WAIT:
+                return {"ok": True, "notices": disk}
+            # A message waited HOOK_WAIT for the hook: it was removed, or the agent sits idle. This command takes
+            # them all, from any folder, so none stays stuck for a folder whose commands may not come. A submit
+            # takes no advice, so the wait stays for the next command.
+            if not at_submit:
+                self.store.delete_meta([f"mailed:{session}"])
+            place = None
         return {"ok": True, "notices": self._take(session, now, place, at_submit) + disk}
-
-    def _hooked(self, session: str, now: float) -> bool:
-        """Whether a Claude Code hook takes this session's messages (#333): it has taken some, and no message
-        has waited for it HOOK_WAIT, as when the hook was removed, or its main agent sits idle."""
-        if self.store.get_meta(f"hooked:{session}") is None:
-            return False
-        mailed = self.store.get_meta(f"mailed:{session}")
-        return mailed is None or now - float(mailed) < HOOK_WAIT
 
     def hook(self, session: str, now: float) -> dict:
         """A session's messages for its Claude Code hook, after a tool call of its main agent (#333): all of them,

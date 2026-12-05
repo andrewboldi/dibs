@@ -146,13 +146,34 @@ KEEP_PANE = (
 )
 
 
+HOOK_MARK = ": dibs-hook; "  # starts every dibs hook line, whatever dibs it runs: setup replaces it, undo removes it
+
+
 def hook_command(mail_dir: Path, dibs_exe: str) -> str:
     """The shell line Claude Code runs after each tool call (#333). With no flag for the session, as on nearly
     every call, it ends at once with status 0. With one, it skips a subagent's call before starting Python,
-    since a subagent's context ends with it, and otherwise hands the call's details to `dibs hook`."""
-    return (f'f={shlex.quote(str(mail_dir))}/"$CLAUDE_CODE_SESSION_ID"; '
+    since a subagent's context ends with it, and otherwise hands the call's details to `dibs hook`. dibs_exe is
+    the dibs executable, or the command that runs it ("<python> -m dibs" when dibs isn't on PATH)."""
+    run = " ".join(shlex.quote(w) for w in ([dibs_exe] if os.path.exists(dibs_exe) else shlex.split(dibs_exe)))
+    return (f'{HOOK_MARK}f={shlex.quote(str(mail_dir))}/"$CLAUDE_CODE_SESSION_ID"; '
             'if [ -n "$CLAUDE_CODE_SESSION_ID" ] && [ -e "$f" ]; then i=$(cat); '
-            f"case \"$i\" in *'\"agent_id\"'*) ;; *) printf '%s' \"$i\" | {shlex.quote(dibs_exe)} hook;; esac; fi")  # fmt: skip
+            f"case \"$i\" in *'\"agent_id\"'*) ;; *) printf '%s' \"$i\" | {run} hook;; esac; fi")  # fmt: skip
+
+
+def _dibs_hook(hook) -> bool:
+    return isinstance(hook, dict) and str(hook.get("command") or "").startswith(HOOK_MARK)
+
+
+def _without_dibs_hooks(entries: list) -> list:
+    """PostToolUse entries without dibs's hooks, any version of them, dropping an entry left with none."""
+    kept = []
+    for entry in entries:
+        if isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
+            entry = {**entry, "hooks": [h for h in entry["hooks"] if not _dibs_hook(h)]}
+            if not entry["hooks"]:
+                continue
+        kept.append(entry)
+    return kept
 
 
 def put_hook(text: str, command: str) -> str | None:
@@ -166,18 +187,19 @@ def put_hook(text: str, command: str) -> str | None:
     entries = hooks.get("PostToolUse", []) if isinstance(hooks, dict) else None
     if not isinstance(entries, list):
         return None
-    if any(isinstance(e, dict) and any(h.get("command") == command for h in e.get("hooks") or [] if isinstance(h, dict))
-           for e in entries):  # fmt: skip
+    ours = [h for e in entries if isinstance(e, dict) for h in e.get("hooks") or [] if _dibs_hook(h)]
+    if [h.get("command") for h in ours] == [command]:
         return text
+    entries = _without_dibs_hooks(entries)  # an earlier setup's, with another dibs (#333)
     entries.append({"matcher": "*", "hooks": [{"type": "command", "command": command, "timeout": 5}]})
     hooks["PostToolUse"] = entries
     settings["hooks"] = hooks
     return json.dumps(settings, indent=2) + "\n"
 
 
-def remove_hook(text: str, command: str) -> str:
-    """Claude Code settings without dibs's hook, keeping everything else, and dropping a PostToolUse or hooks
-    left empty; the text as it was if it isn't JSON."""
+def remove_hook(text: str) -> str:
+    """Claude Code settings without dibs's hooks, any version of them, keeping everything else, and dropping a
+    PostToolUse or hooks left empty; the text as it was if it isn't JSON."""
     try:
         settings = json.loads(text)
     except ValueError:
@@ -185,13 +207,7 @@ def remove_hook(text: str, command: str) -> str:
     hooks = settings.get("hooks") if isinstance(settings, dict) else None
     if not isinstance(hooks, dict) or not isinstance(hooks.get("PostToolUse"), list):
         return text
-    kept = []
-    for entry in hooks["PostToolUse"]:
-        if isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
-            entry = {**entry, "hooks": [h for h in entry["hooks"] if not (isinstance(h, dict) and h.get("command") == command)]}
-            if not entry["hooks"]:
-                continue
-        kept.append(entry)
+    kept = _without_dibs_hooks(hooks["PostToolUse"])
     if kept:
         hooks["PostToolUse"] = kept
     else:
@@ -348,18 +364,16 @@ def _put_claude_hook(home: Path, command: str, record: dict, lines: list[str], d
     lines.append(f"Claude Code: {'would add' if dry_run else 'added'} a hook to {settings} that hands each session "
                  "its dibs messages after its tool calls.")  # fmt: skip
     if not dry_run:
-        record["hook_command"] = command
         record.setdefault("json", [])
         if str(settings) not in record["json"]:
             record["json"].append(str(settings))
-        _write(settings, new, record, strip=lambda text: remove_hook(text, command))
+        _write(settings, new, record, strip=remove_hook)
 
 
 def _strip_for(key: str, record: dict) -> Callable[[str], str]:
     """What takes dibs's part out of a file the user edited since setup: the hook in Claude Code's settings
     (#333), the instructions block anywhere else."""
-    command = record.get("hook_command") or ""
-    return (lambda text: remove_hook(text, command)) if key in record.get("json", []) else remove_block
+    return remove_hook if key in record.get("json", []) else remove_block
 
 
 def undo(home: Path, *, service: bool) -> list[str]:
