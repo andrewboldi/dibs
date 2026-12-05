@@ -112,7 +112,7 @@ class Job:
     lined: float | None = None  # a replacement that kept its place lines up as submitted when the job it replaced was (#282)
     gpu_unasked_told: bool = False  # it asked for no GPU, held a little on one, and its session was told (#246)
     hard_limit: int | None = None  # its scope's RAM limit at launch, a step above its request while RAM was free (#249)
-    grew_told: bool = False  # it held over twice its RAM request, and its session was told (#251)
+    grew_told: bool = False  # it held more than its RAM request, and its session was told (#251, #336)
     overrun_told: bool = False  # it ran past its estimate and a little, and its session was told unless a sweep was (#336)
     peak_swap: int | None = None  # the most it held in swap, spilled past its RAM limit or moved there (#257)
     swap_stopped: bool = False  # dibs stopped it for thrashing at its limit, or for the swap it held (#257)

@@ -133,7 +133,7 @@ OVER_ASK_RUNS = 3  # runs that finished well, the job's own too, that must agree
 OVER_ASK_CPU_RAN = 120.0  # seconds: a shorter run says little about how many CPUs it keeps busy (#336)
 LONGEST_RUNS = 3  # earlier runs like a job it takes to expect an overrun as long as the longest (#227)
 SHOWS_RAM_AFTER = 60.0  # seconds: a run that failed or was cancelled sooner doesn't show what its command needs (#280)
-GROWN_TELL = 2.0  # a job holding more than this many times its RAM request has its session told (#251)
+GROWN_TELL = 1.0  # a job holding more than this many times its RAM request has its session told (#251, #336)
 WAIT_RECHECK = 5.0  # a long-polling wait re-checks its jobs at least this often
 LOG_MAX = 5 * 1024 * 1024
 
@@ -1630,7 +1630,7 @@ class Daemon:
                      format_size(job.request.mem), into, format_size(job.ram_limit))  # fmt: skip
 
     def _tell_grown(self, now: float) -> None:
-        """Tell a job's session, once, when the job holds more than twice the RAM it asked for (#251).
+        """Tell a job's session, once, as soon as the job holds more RAM than it asked for (#251, #336).
         Growing (#155, #182, #228, #249) spared it the kill, whose reason said what --mem to ask, and its
         next run may find no room to grow. As request advice: once, at a command from the job's own
         folder (#221) or, half an hour on, from any (#306), at most once an hour per script."""
