@@ -125,6 +125,11 @@ class Suspend:
             if self._monitor is not None and self._monitor.poll() is None:
                 self._monitor.terminate()
 
+    def sleeping(self) -> bool:
+        """Between logind's sleep signal and the wake, or WAKE_MISSED with no wake: a look at the GPUs then
+        blocks for as long as the driver takes to suspend them, holding up the daemon's whole loop (#329)."""
+        return self._sleeping is not None and time.monotonic() - self._sleeping < WAKE_MISSED
+
     def paused_jobs(self) -> set[int]:
         """The jobs whose CUDA processes are paused now."""
         return set(self._paused.values())
