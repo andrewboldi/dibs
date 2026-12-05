@@ -1184,7 +1184,9 @@ class Daemon:
         # job may borrow (#148): --retry decides whether one dibs has to stop runs again.
         unreserved = self.capacity.mem - self._outside_mem(now, running) - sum(_limit(j) + self._escaped_recent(j, now) for j in running)
         spare, keep = self._spare(running, launch=True)  # for headroom at launch (#249)
-        given = 0  # headroom given in this pass: with borrowing off, from RAM nobody reserved (#339)
+        # Headroom out and unused: running jobs', and what this pass gives. With borrowing off, a launch's step
+        # comes only from RAM nobody reserved, and none of that is free for it either (#339).
+        given = sum(j.hard_limit - _limit(j) for j in running if j.hard_limit and j.hard_limit > _limit(j))
         for start in current.starts:
             job = by_id[start.job_id]
             borrowed = job.request.mem > unreserved

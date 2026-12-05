@@ -29,7 +29,7 @@ class Config:
     # decision of 2026-12-03: dibs doesn't assume use below a request; it tells agents that ask for too much (#339).
     borrow_ram: bool = False
     huge_pages: bool = False  # let jobs have transparent huge pages (#225)
-    ram_reserve: int = 3 * GiB // 2  # less available is a shortage; with borrow_ram, jobs fill the rest by use (#253)
+    ram_reserve: int = 3 * GiB // 2  # less available is a shortage; launch headroom and borrow_ram leave it free (#253)
     agent_files: tuple[str, ...] = ()  # more instructions files for dibs setup (agent CLIs it doesn't know)
 
 

@@ -63,8 +63,9 @@ call. Read them, and don't filter them out of dibs's output.
   swap, up to half its --mem more, and keeps running, slower whenever it touches what went there.
   Past that it is killed, all of it, even when only one of its processes went over, and a job that
   waits on swap most of the time is stopped, with the --mem to ask for (with --retry, dibs runs it
-  again with that). While the machine has RAM free, a job's limit sits a step (a quarter of --mem,
-  at least 1G) above it, so a quick jump past --mem stays in RAM.
+  again with that). While RAM nobody reserved is free, a job's limit sits a step (a quarter of --mem,
+  at least 1G) above it, so a quick jump past --mem stays in RAM; a job that starts later may
+  reserve that RAM, so a job that jumps into it is the first stopped if the machine runs short.
   dibs counts a running job at what it reserved, however little of that it uses, so other jobs
   wait for RAM yours reserved and doesn't use: dibs tells you when a job and its last runs used far
   less than they asked for. A job that nears its --mem may grow past it into RAM no other job
