@@ -66,3 +66,65 @@ def test_the_hook_reads_as_little_after_a_busy_hour_as_after_a_quiet_one(make_da
     _done(d, tmp_path, 40, now[0] + 3)
     many = _decoded(monkeypatch, lambda: d.hook("s1", now[0] + 4))
     assert many == few, (few, many)
+
+
+# dibs hook: what Claude Code's PostToolUse hook runs when a session's flag is there.
+
+import json  # noqa: E402
+import subprocess  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from test_cli import RES, dibs  # noqa: E402,F401 (dibs is a fixture)
+
+
+def _hook(dibs_env, given, cwd):
+    return subprocess.run([PY, "-m", "dibs", "hook"], input=json.dumps(given), env=dibs_env, capture_output=True,
+                          text=True, cwd=cwd, timeout=30)  # fmt: skip
+
+
+def _a_failure(dibs, session="s1"):
+    out = dibs("submit", *RES, "--json", "--", PY, "-c", "import sys; sys.exit(3)", env={"DIBS_SESSION": session},
+               check=0).stdout  # fmt: skip
+    j = json.loads(out)["id"]
+    for _ in range(200):  # watched as another session, so nothing of s1's is told or seen
+        if any(line.split()[:2] == [str(j), "failed"] for line in dibs("queue", "--all", env={"DIBS_SESSION": "x"}).stdout.splitlines()):
+            return j
+        time.sleep(0.1)
+    raise AssertionError("the job never failed")
+
+
+def test_dibs_hook_says_nothing_and_starts_nothing_without_a_daemon(dibs_env, tmp_path):
+    done = _hook(dibs_env, {"session_id": "s1", "hook_event_name": "PostToolUse"}, tmp_path)
+    assert (done.returncode, done.stdout, done.stderr) == (0, "", "")
+    assert not (Path(dibs_env["DIBS_HOME"]) / "dibs.sock").exists()
+
+
+def test_dibs_hook_gives_the_main_agent_its_messages_as_context(dibs, dibs_env, tmp_path):
+    j = _a_failure(dibs)
+    done = _hook(dibs_env, {"session_id": "s1", "hook_event_name": "PostToolUse"}, tmp_path)
+    out = json.loads(done.stdout)["hookSpecificOutput"]
+    assert out["hookEventName"] == "PostToolUse" and f"dibs: job {j}" in out["additionalContext"], out
+    assert _hook(dibs_env, {"session_id": "s1"}, tmp_path).stdout == ""  # told once
+
+
+def test_dibs_hook_on_a_subagents_call_says_nothing_and_keeps_the_messages(dibs, dibs_env, tmp_path):
+    j = _a_failure(dibs)
+    sub = _hook(dibs_env, {"session_id": "s1", "agent_id": "a1", "agent_type": "general-purpose"}, tmp_path)
+    assert (sub.returncode, sub.stdout) == (0, "")
+    main = _hook(dibs_env, {"session_id": "s1"}, tmp_path)
+    assert f"dibs: job {j}" in json.loads(main.stdout)["hookSpecificOutput"]["additionalContext"]
+
+
+def test_dibs_hook_against_a_daemon_of_another_build_says_nothing_and_restarts_nothing(monkeypatch, capsys, tmp_path):
+    import io
+
+    from dibs import cli
+    from dibs.paths import get_paths
+
+    monkeypatch.setattr(cli.dc, "_request", lambda sock, payload, timeout: {"ok": False, "code": "build_mismatch"})
+    monkeypatch.setattr(cli.dc, "start_daemon", lambda *a, **k: (_ for _ in ()).throw(AssertionError("started")))
+    monkeypatch.setattr(cli.dc, "stop_daemon", lambda *a, **k: (_ for _ in ()).throw(AssertionError("stopped")))
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": "s1"})))
+    paths = get_paths({"DIBS_HOME": str(tmp_path / "home"), "HOME": str(tmp_path)})
+    assert cli.cmd_hook(None, paths, []) == 0
+    assert capsys.readouterr() == ("", "")
