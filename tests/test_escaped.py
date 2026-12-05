@@ -73,7 +73,8 @@ def test_the_session_is_told_once_its_job_runs_programs_its_limit_doesnt_hold(ma
     for _ in range(3):
         now[0] += 15
         d.tick()
-    told = [e["message"] for e in d.store.events(0.0) if e["kind"] == "advice" and e.get("job") == a]
+    told = [e["message"] for e in d.store.events(0.0)
+            if e["kind"] == "advice" and e.get("job") == a and "left its scope" in e["message"]]  # not its overrun (#336)
     assert len(told) == 1
     assert "snap.chromium.chromedriver" in told[0] and "3G" in told[0] and "isn't a snap" in told[0]
     assert job(d, a).peak_escaped == 3 * GiB
