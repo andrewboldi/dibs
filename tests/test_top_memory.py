@@ -117,3 +117,18 @@ def test_swap_used_outside_dibs_shows_from_a_hundredth_of_the_swap(snapshot):
     assert "outside" not in tiny and "▒" not in tiny, tiny
     some = meters(lines_of(_machine(snapshot, jobs, swap={"total": 24 * GiB, "outside": GiB})))["swap"]
     assert "1G used outside" in some and "▒" in some, some
+
+
+def test_top_is_told_each_running_jobs_swap_limit(make_daemon, tmp_path):
+    from dataclasses import replace
+
+    from dibs.daemon import swap_limit
+    from test_daemon import finished
+
+    d = make_daemon()
+    j = submit(d, tmp_path, [PY, "-c", "import time; time.sleep(30)"], mem=4 * GiB)
+    run_until(d, lambda: job(d, j).state == State.RUNNING)
+    assert {v["id"]: v for v in d.snapshot()["jobs"]}[j]["swap_limit"] == 2 * GiB  # half its request (#257)
+    assert swap_limit(replace(job(d, j), request=replace(job(d, j).request, exclusive=True))) == 0
+    d.cancel([j])
+    run_until(d, lambda: finished(d, j))

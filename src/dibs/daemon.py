@@ -173,6 +173,12 @@ def _limit(job: Job) -> int:
     return max(job.request.mem, job.ram_limit or 0)
 
 
+def swap_limit(job: Job) -> int:
+    """What a job may hold in swap, set at its launch: SPILL_SHARE of its RAM request, none for an exclusive
+    job (#257). dibs top draws it on the swap meter."""
+    return 0 if job.request.exclusive else int(job.request.mem * SPILL_SHARE)
+
+
 def _shows_ram(job: Job) -> bool:
     """Whether an earlier run's peak RAM shows what its command needs (#280): it finished normally, ran
     SHOWS_RAM_AFTER or longer, or was killed at its RAM limit. A run that failed at startup or was
@@ -1178,7 +1184,7 @@ class Daemon:
                 job.shim_pid, job.shim_ticks, job.unit = launcher.launch(
                     job, self.paths, use_systemd=self.use_systemd, vendor=getattr(self.backend, "vendor", "nvidia"),
                     huge_pages=self.config.huge_pages, mem_limit=job.hard_limit,
-                    swap_limit=0 if job.request.exclusive else int(job.request.mem * SPILL_SHARE),  # #257
+                    swap_limit=swap_limit(job),  # #257
                 )
             except Exception as e:  # anything that stops the launch fails this job, not the daemon
                 job.state, job.ended, job.exit_code = State.FAILED, now, 127
@@ -2756,6 +2762,7 @@ class Daemon:
             # use (at its reservation while dibs can't see it), and swap.
             view["mem_in_use"] = self._held.get(job.id, job.request.mem) + self._escaped.get(job.id, 0)
             view["swap_in_use"] = self._swap.get(job.id, 0)
+            view["swap_limit"] = swap_limit(job)
         return view
 
     def _swap_shown(self) -> dict | None:
