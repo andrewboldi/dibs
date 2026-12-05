@@ -110,6 +110,9 @@ PANE_EVERY = 15.0  # seconds between samples of terminals' CPU time (#158)
 HEAVY_FOR = 120.0  # a terminal that keeps HEAVY_SHARE of the cores busy this long gets its agent told
 HEAVY_SHARE = 1 / 6  # of the machine's cores, at least 2
 TELL_EVERY = 3600.0  # seconds: at most this often per terminal
+HOOK_WAIT = 1800.0  # seconds: messages a session's Claude Code hook leaves waiting this long go to its commands (#333)
+MESSAGES = ("stop", "heavy", "idle_gpu", "disk_writer", "gpu_unasked", "failed", "advice")  # what sessions are told
+_FLAG_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # a session id safe as a flag's file name (#333)
 TOLD_WINDOW = 86400.0  # how far back a session is told, at its next dibs command, what the guard stopped (#135)
 FAILED_FOR = 3600.0  # seconds: a failed job is told at each of its session's dibs commands this long at most (#176)
 PLACE_WAIT = 1800.0  # seconds: a job's notice its own folder hasn't picked up then goes to any command of its session (#221)
@@ -641,7 +644,7 @@ class Daemon:
         if action == "end":
             self.store.set_meta("momentum", "null")
             if current:
-                self.store.add_event("momentum", {**current, "ended": now}, now)
+                self._event("momentum", {**current, "ended": now}, now)
             return {"ok": True, "momentum": None}
         session = req.get("session") or "unknown"
         why, seconds = (req.get("why") or "").strip(), req.get("seconds")
@@ -661,7 +664,7 @@ class Daemon:
         grant = {"session": session, "label": req.get("session_label") or session[:4], "granted": now,
                  "until": now + float(seconds), "why": why}  # fmt: skip
         self.store.set_meta("momentum", json.dumps(grant))
-        self.store.add_event("momentum", grant, now)
+        self._event("momentum", grant, now)
         for j in mine:  # its waiting jobs count as a quarter of their estimates from now on
             pull = (1 - MOMENTUM_SHARE) * j.request.time
             j.tag = max(j.submitted, j.tag - pull)
@@ -936,6 +939,8 @@ class Daemon:
             if op == "notices":
                 return self.notices(str(request["session"]), self.clock(), request.get("seen") or (),
                                     at_submit=bool(request.get("at_submit")), cwd=request.get("cwd"))  # fmt: skip
+            if op == "hook":
+                return self.hook(str(request["session"]), self.clock())
             if op == "seen":
                 self._mark_seen(str(request["session"]), request.get("ids") or (), self.clock())
                 return {"ok": True}
@@ -1454,7 +1459,7 @@ class Daemon:
         message = (f"Job {job.id} ({job.name}) keeps the integrated GPU {round(busy)}% busy without asking for it. "
                    "Submit such jobs with --igpu: dibs then gives that GPU to one job at a time (it also draws the "
                    "screen) and points the job's OpenGL and Vulkan at it.")  # fmt: skip
-        self.store.add_event("advice", {"session": job.session, "job": job.id, "message": message}, now)
+        self._event("advice", {"session": job.session, "job": job.id, "message": message}, now)
 
     def _find_escaped(self, running: list[Job]) -> dict[str, int]:
         """Scopes beside the running jobs' own whose oldest process descends from a job's shim."""
@@ -1491,7 +1496,7 @@ class Daemon:
                    f"do: they hold {format_size(held)} that its --mem doesn't limit, and dibs counts them as the "
                    "job's. A browser that isn't a snap, like Playwright's bundled Chromium or Google Chrome, runs "
                    "inside the job's limit.")  # fmt: skip
-        self.store.add_event("advice", {"session": job.session, "job": job.id, "message": message}, now)
+        self._event("advice", {"session": job.session, "job": job.id, "message": message}, now)
 
     def _stop_thrashing(self, now: float) -> None:
         """Stop a job that has waited on memory THRASH_PRESSURE or more of the time for THRASH_AFTER at
@@ -1623,7 +1628,7 @@ class Daemon:
             message = (f"Job {job.id} ({job.name}) asked for {format_size(job.request.mem)} of RAM and holds "
                        f"{format_size(held)}, grown into RAM the machine had free: --mem {format_size(ask)} would "
                        "size its next run.")  # fmt: skip
-            self.store.add_event("advice", {"session": job.session, "job": job.id, "message": message}, now)
+            self._event("advice", {"session": job.session, "job": job.id, "message": message}, now)
 
     def _spare(self, running: list[Job]) -> tuple[int, int]:
         """RAM the machine really has free beyond what dibs planned, and what must stay free: available
@@ -1654,6 +1659,35 @@ class Daemon:
         place = self._place(cwd) if cwd else None
         if place is not None:
             self._place_seen[(session, place)] = now
+        disk = [{"time": now, "message": self._disk_line, "kind": "disk"}] if self._disk_line else []  # #211
+        if self._hooked(session, now):  # its Claude Code hook takes the rest (#333)
+            return {"ok": True, "notices": disk}
+        self.store.delete_meta([f"mailed:{session}"])
+        return {"ok": True, "notices": self._take(session, now, place, at_submit) + disk}
+
+    def _hooked(self, session: str, now: float) -> bool:
+        """Whether a Claude Code hook takes this session's messages (#333): it has taken some, and no message
+        has waited for it HOOK_WAIT, as when the hook was removed, or its main agent sits idle."""
+        if self.store.get_meta(f"hooked:{session}") is None:
+            return False
+        mailed = self.store.get_meta(f"mailed:{session}")
+        return mailed is None or now - float(mailed) < HOOK_WAIT
+
+    def hook(self, session: str, now: float) -> dict:
+        """A session's messages for its Claude Code hook, after a tool call of its main agent (#333): all of them,
+        from any of its folders, since only the main agent hears them. A failed job is told once, as it stays in
+        the conversation. Not the disk line: every command says that."""
+        if _FLAG_NAME.fullmatch(session):
+            with contextlib.suppress(OSError):
+                (self.paths.mail_dir / session).unlink()
+        self.store.delete_meta([f"mailed:{session}"])
+        self.store.set_meta(f"hooked:{session}", repr(now))
+        notices = self._take(session, now, None, at_submit=False)
+        self._mark_seen(session, [n["job"] for n in notices if n["kind"] == "failed"], now)
+        return {"ok": True, "notices": notices}
+
+    def _take(self, session: str, now: float, place: str | None, at_submit: bool) -> list[dict]:
+        """The session's messages not yet told, for a command from `place` (None: all of them), marked told."""
         key = f"told:{session}"
         told = float(self.store.get_meta(key) or 0.0)
         events = [e for e in self.store.events(min(max(told, now - TOLD_WINDOW), now - FAILED_FOR)) if e.get("session") == session]
@@ -1678,9 +1712,7 @@ class Daemon:
                 else:
                     self.store.set_meta(f"told_advice_event:{e['event_id']}", repr(now))
             told_now += [{"time": e["time"], "message": e["message"], "kind": "advice"} for e in advice]
-        if self._disk_line:  # machine-wide, so every command of every session says it (#211)
-            told_now.append({"time": now, "message": self._disk_line, "kind": "disk"})
-        return {"ok": True, "notices": told_now}
+        return told_now
 
     def _place(self, path: str) -> str:
         """Where a job or a command works (#221): the git working tree around `path` (the folder that holds
@@ -1777,7 +1809,21 @@ class Daemon:
             if now - float(self.store.get_meta(key) or -math.inf) < ADVISE_EVERY:
                 continue
             self.store.set_meta(key, repr(now))
-            self.store.add_event("advice", {"session": job.session, "job": job.id, "message": message}, now)
+            self._event("advice", {"session": job.session, "job": job.id, "message": message}, now)
+
+    def _event(self, kind: str, data: dict, now: float) -> None:
+        """Record an event. A message for a session also leaves a flag its Claude Code hook looks for, and notes
+        since when one has waited (#333)."""
+        self.store.add_event(kind, data, now)
+        session = data.get("session")
+        if kind not in MESSAGES or not session:
+            return
+        if _FLAG_NAME.fullmatch(session):
+            with contextlib.suppress(OSError):
+                self.paths.mail_dir.mkdir(mode=0o700, exist_ok=True)
+                (self.paths.mail_dir / session).touch()
+        if self.store.get_meta(f"mailed:{session}") is None:
+            self.store.set_meta(f"mailed:{session}", repr(now))
 
     def _mark_seen(self, session: str, ids: Sequence[int], now: float) -> None:
         """The session looked at these jobs (dibs show, wait or logs): the ended ones are no longer told (#176)."""
@@ -1832,7 +1878,7 @@ class Daemon:
             if now - self._told_programs.get(program, -math.inf) < TELL_EVERY:
                 continue
             self._told_programs[program] = now
-            self.store.add_event("heavy", event, now)
+            self._event("heavy", event, now)
             log.info("told the agent in %s: %s kept %.0f cores busy outside dibs", path.rsplit("/", 1)[-1],
                      event["command"], cores)  # fmt: skip
 
@@ -1956,7 +2002,7 @@ class Daemon:
         event = guard.stop_for_ram(pid, held, max(0, total - used), total)
         if event is None:
             return False
-        self.store.add_event("stop", event, now)
+        self._event("stop", event, now)
         log.info("guard stopped pid %d, holding %s of RAM while the machine was short of memory: %s",
                  pid, format_size(held), event["command"])  # fmt: skip
         self._relief_note = f"stopped pid {pid}, holding {format_size(held)}"
@@ -2161,7 +2207,7 @@ class Daemon:
             key = f"disk_told:{session}"
             if now - float(self.store.get_meta(key) or -math.inf) >= DISK_TELL_EVERY:
                 self.store.set_meta(key, repr(now))
-                self.store.add_event("disk_writer", {"session": session, "message": message}, now)
+                self._event("disk_writer", {"session": session, "message": message}, now)
 
     def _disk_falling(self, now: float) -> bool:
         """A glance at the free space of the disks the last look found, which costs a microsecond, kept as
@@ -2313,7 +2359,7 @@ class Daemon:
             job.gpu_idle_held = max(job.gpu_idle_held or 0, sum(big.values()))
             if self._lost_at_sleep(job, now):  # told at once, whether or not others wait (#292)
                 job.gpu_idle_told = now
-                self.store.add_event("idle_gpu", {"session": job.session, "job": job.id,
+                self._event("idle_gpu", {"session": job.session, "job": job.id,
                                                   "message": _sleep_lost_message(job, now - self._woke[1])}, now)  # fmt: skip
                 log.info("told the session of job %d: its GPU work most likely didn't survive the suspend", job.id)
             elif now - job.gpu_idle_since >= IDLE_AFTER and (job.gpu_idle_told is None or now - job.gpu_idle_told >= IDLE_TELL_EVERY):
@@ -2322,7 +2368,7 @@ class Daemon:
                     waiting = sum(1 for p in current.predictions.values() if {"VRAM", "GPUs"} & set(p.lacks))
                 if waiting:
                     job.gpu_idle_told = now
-                    self.store.add_event("idle_gpu", {"session": job.session, "job": job.id,
+                    self._event("idle_gpu", {"session": job.session, "job": job.id,
                                                       "message": _idle_message(job, now, waiting)}, now)  # fmt: skip
                     log.info("told the session of job %d: it holds %s of GPU memory with the GPU idle", job.id,
                              format_size(job.gpu_idle_held))  # fmt: skip
@@ -2338,7 +2384,7 @@ class Daemon:
             message = (f"dibs paused job {job.id}'s GPU work for the suspend and couldn't restore it after the wake "
                        f"({error}): it most likely won't continue. Check its output: if it has stopped, cancel it and "
                        "resubmit it, from a checkpoint if it has one.")  # fmt: skip
-            self.store.add_event("idle_gpu", {"session": job.session, "job": job.id, "message": message}, now)
+            self._event("idle_gpu", {"session": job.session, "job": job.id, "message": message}, now)
             log.info("told the session of job %d: its GPU work couldn't be restored after the suspend", job.id)
 
     def _lost_at_sleep(self, job: Job, now: float) -> bool:
@@ -2478,7 +2524,7 @@ class Daemon:
                 g, used = max(per_gpu.items(), key=lambda kv: kv[1])
                 pid = max(per_gpu_pids.get(g, {}).items(), key=lambda kv: kv[1], default=(None, 0))[0]
                 program = os.path.basename((procs.cmdline(pid) or [""])[0]) if pid else ""
-                self.store.add_event("gpu_unasked", {"session": job.session, "job": job.id, "message": (
+                self._event("gpu_unasked", {"session": job.session, "job": job.id, "message": (
                     f"Job {job.id} ({job.name}) asked for no GPU, and {f'its program {program}' if program else 'it'} "
                     f"holds {format_size(used)} on GPU {g}: CUDA can't see a GPU in it, but a browser or a graphics "
                     f"library may open one anyway. A job without --vram may hold up to {format_size(UNASKED_GPU)} on "
@@ -2505,7 +2551,7 @@ class Daemon:
                 self._push_stop(job, now)
 
         for event in guard.enforce(verdicts):
-            self.store.add_event("stop", event, now)
+            self._event("stop", event, now)
             log.info("guard stopped pid %d on GPU %d: %s", event["pid"], event["gpu"], event["command"])
         self.outside = [
             {
@@ -2702,7 +2748,7 @@ class Daemon:
             if job.snapshot_kept:
                 self.store.update_job(job)
         if job.state == State.FAILED:  # its session is told at its next dibs commands (#176)
-            self.store.add_event("failed", {"session": job.session, "job": job.id}, job.ended or self.clock())
+            self._event("failed", {"session": job.session, "job": job.id}, job.ended or self.clock())
         for callback in self._callbacks:
             callback(job)
 
@@ -2717,6 +2763,13 @@ class Daemon:
         lapsed += [k for k, v in self.store.meta_items("seen:") if now - float(v) > TOLD_WINDOW]  # #176
         lapsed += [k for k, v in self.store.meta_items("advised:") if now - float(v) > TOLD_WINDOW]  # #169
         lapsed += [k for k, v in self.store.meta_items("told_advice_event:") if now - float(v) > TOLD_WINDOW]  # #221
+        lapsed += [k for k, v in self.store.meta_items("hooked:") if now - float(v) > TOLD_WINDOW]  # #333
+        lapsed += [k for k, v in self.store.meta_items("mailed:") if now - float(v) > TOLD_WINDOW]  # #333
+        mail = self.paths.mail_dir
+        for flag in mail.iterdir() if mail.is_dir() else ():
+            with contextlib.suppress(OSError):
+                if now - flag.stat().st_mtime > TOLD_WINDOW:
+                    flag.unlink()
         staging = self.paths.state_dir / "snapshots"  # copies a submit never claimed (#172)
         for folder in staging.iterdir() if staging.is_dir() else ():
             with contextlib.suppress(OSError):
