@@ -65,13 +65,14 @@ call. Read them, and don't filter them out of dibs's output.
   waits on swap most of the time is stopped, with the --mem to ask for (with --retry, dibs runs it
   again with that). While the machine has RAM free, a job's limit sits a step (a quarter of --mem,
   at least 1G) above it, so a quick jump past --mem stays in RAM.
-  While a running job uses less than it reserved, dibs may start other jobs in the difference; if
-  the machine then runs short, a job started that way is the one stopped: with --retry dibs runs it
-  again, otherwise it fails with a note to resubmit it. A job that nears its --mem may grow past it
-  into RAM no other job reserved, or failing that into RAM other jobs reserved but aren't using, or,
-  while the machine has RAM free, into the room dibs keeps beside other jobs; if the machine then
-  runs short, a job grown that way is the first one stopped. Only --mem is promised: size it for
-  the job's real peak.
+  dibs counts a running job at what it reserved, however little of that it uses, so other jobs
+  wait for RAM yours reserved and doesn't use: dibs tells you when a job and its last runs used far
+  less than they asked for. A job that nears its --mem may grow past it into RAM no other job
+  reserved; if the machine then runs short, a job grown that way is the first one stopped. (Where
+  borrow_ram is on, dibs also starts jobs in RAM others reserved but aren't using, and grows them
+  into it; those are stopped first when the machine runs short: with --retry dibs runs one again,
+  otherwise it fails with a note to resubmit it.) Only --mem is promised: size it for the job's
+  real peak.
 - `--vram SIZE`: GPU memory on each GPU it uses. Leave it out for a CPU-only job: CUDA can't see a
   GPU in it then, though a browser or a graphics library may still open one. Such a job may hold up
   to 64M on a GPU, and is stopped past that; to keep a program off the GPU, use its own switch (a

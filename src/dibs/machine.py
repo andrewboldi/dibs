@@ -25,9 +25,11 @@ class Config:
     guard: str = "all"
     guard_allow: tuple[str, ...] = ()
     guard_desktop: bool = True  # leave alone GPU programs launched from the desktop (#92)
-    borrow_ram: bool = True  # plan RAM by what running jobs use, not only what they reserved (#86)
+    # Plan RAM by what running jobs use, not only what they reserved (#86). Off by default since the user's
+    # decision of 2026-12-03: dibs doesn't assume use below a request; it tells agents that ask for too much (#339).
+    borrow_ram: bool = False
     huge_pages: bool = False  # let jobs have transparent huge pages (#225)
-    ram_reserve: int = 3 * GiB // 2  # RAM the machine keeps free; jobs fill the rest, by what they use (#253)
+    ram_reserve: int = 3 * GiB // 2  # less available is a shortage; with borrow_ram, jobs fill the rest by use (#253)
     agent_files: tuple[str, ...] = ()  # more instructions files for dibs setup (agent CLIs it doesn't know)
 
 

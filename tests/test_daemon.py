@@ -832,11 +832,12 @@ def test_submit_tells_the_session_how_its_estimates_compared(daemon, tmp_path):
 
 def _borrowing(make_daemon, tmp_path, monkeypatch, *, ran, pressure=0.0, config=None, now=None, retry=True,
                meminfo=None, mem=8 * GiB):  # fmt: skip
-    """Job A reserves 12G of 16G and has used 2G after `ran` seconds; job B then asks for `mem`, 8G."""
+    """Job A reserves 12G of 16G and has used 2G after `ran` seconds; job B then asks for `mem`, 8G. With
+    borrowing on, unless `config` says otherwise: it's off by default (#339)."""
     from dibs.machine import Config
 
     now = now or [time.time()]
-    d = make_daemon(config=config or Config(), clock=lambda: now[0], meminfo=meminfo or (lambda: (16 * GiB, 2 * GiB)),
+    d = make_daemon(config=config or Config(borrow_ram=True), clock=lambda: now[0], meminfo=meminfo or (lambda: (16 * GiB, 2 * GiB)),
                     pressure=pressure if callable(pressure) else (lambda: pressure))  # fmt: skip
     a, stat, go = _job_holding(d, tmp_path, monkeypatch, 12 * GiB)
     stat.write_text(f"anon {2 * GiB}\nshmem 0\n")

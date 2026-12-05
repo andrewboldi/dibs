@@ -164,7 +164,10 @@ def test_a_job_below_the_headroom_it_was_launched_with_isnt_at_its_limit(make_da
 def test_a_job_pressing_its_own_limit_isnt_the_machine_running_short(make_daemon, tmp_path, monkeypatch):
     # Its processes waiting on its own swap raise the machine's pressure too: that mustn't stop jobs
     # starting on unused RAM, or growing into RAM the machine has free, or count as a shortage.
+    from dataclasses import replace
+
     d, a, look, go = _thrashing(make_daemon, tmp_path, monkeypatch, retry=True, stall=15.0)
+    d.config = replace(d.config, borrow_ram=True)  # starting on unused RAM, which is off by default (#339)
     d.pressure = lambda: 15.0  # all of it A's own
     d._meminfo = lambda: (16 * GiB, int(15.5 * GiB))  # and the machine under its reserve
     d.swap_free = lambda: 10 * GiB
