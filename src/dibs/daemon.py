@@ -727,14 +727,19 @@ class Daemon:
                 log.info("hold ended")
             self.schedule()
             return {"ok": True, "hold": None}
+        if action != "hold":
+            return _rejected(f"unknown hold action {action!r}: show, hold or end")
         folders, why, seconds = req.get("folders"), (req.get("why") or "").strip(), req.get("seconds")
         if not isinstance(folders, list) or not folders or not all(isinstance(f, str) and os.path.isabs(f) for f in folders):
             return _rejected("name the folders whose queued jobs may start, as absolute paths")
+        if missing := [f for f in folders if not os.path.isdir(f)]:  # a typo would hold every job, its own too
+            return _rejected(f"no folder {missing[0]}")
         if not why:
             return _rejected("say why in a sentence, and that the user asked for it")
         if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 60 <= seconds <= HOLD_MAX:
             return _rejected("a hold lasts from a minute to 24 hours")
-        hold = {"folders": [os.path.normpath(f) for f in folders], "since": now, "until": now + float(seconds), "why": why}
+        # A job's folder is os.getcwd()'s, symlinks resolved, so the hold's are too.
+        hold = {"folders": [os.path.realpath(f) for f in folders], "since": now, "until": now + float(seconds), "why": why}
         self.store.set_meta("hold", json.dumps(hold))
         self._event("hold", hold, now)
         log.info("hold until %s: only queued jobs in %s start: %s",

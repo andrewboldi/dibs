@@ -130,3 +130,27 @@ def test_dibs_top_shows_held_jobs_as_held(make_daemon, tmp_path):
     text = render.render_top(snap, width=160, height=40, color=False)
     assert "can't run" not in text, text
     assert "held until 21:00" in text, text
+
+
+def test_a_hold_named_through_a_symlink_lets_its_jobs_start(make_daemon, tmp_path):
+    # Review of #342: a job's folder is the one os.getcwd() gives, with symlinks resolved.
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "link").symlink_to(real)
+    d = make_daemon(cap=capacity(cpus=[0]))
+    _hold(d, tmp_path / "link")
+    inside = submit(d, real, [PY, "-c", "pass"])
+    run_until(d, lambda: finished(d, inside))
+
+
+def test_a_hold_on_a_folder_that_doesnt_exist_is_refused(make_daemon, tmp_path):
+    # Review of #342: a mistyped folder would hold every queued job, the agent's own too.
+    d = make_daemon()
+    resp = d.hold({"action": "hold", "folders": [str(tmp_path / "typo")], "seconds": 3600.0, "why": "the user asked"})
+    assert not resp["ok"] and "typo" in resp["error"], resp
+    assert not d.hold({"action": "grant", "folders": [str(tmp_path)], "seconds": 3600.0, "why": "x"})["ok"]
+
+
+def test_the_hold_command_refuses_a_length_or_reason_without_folders(capsys):
+    assert cli.cmd_hold(cli.build_parser().parse_args(["hold", "--for", "6h", "--why", "x"]), None, None) == 2
+    assert "name the folders" in capsys.readouterr().err

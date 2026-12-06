@@ -328,6 +328,9 @@ def cmd_run(args, paths: Paths, command: list[str]) -> int:
 
 
 def cmd_hold(args, paths: Paths, _) -> int:
+    if not args.end and not args.folders and (args.duration is not None or args.why):
+        print("dibs: name the folders whose queued jobs may start", file=sys.stderr)
+        return 2
     client = dc.Client(paths)
     if args.end:
         client.call("hold", action="end")
