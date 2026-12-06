@@ -103,6 +103,7 @@ HEAT_WINDOW = 600.0  # seconds: dibs top says how much of this long the CPU slow
 LOAD_WINDOW = 600.0  # seconds of them kept
 MOMENTUM_SHARE = 0.25  # under momentum, a session's jobs count as this share of their estimates (#94)
 MOMENTUM_MAX = 12 * 3600.0  # seconds a grant may last
+HOLD_MAX = 24 * 3600.0  # seconds the user's hold on queued jobs may last (#342)
 EARLY_STOP = 60.0  # seconds: a job stopped for VRAM sooner than this was likely still growing (#80)
 ALIVE_EVERY = 60.0  # seconds: how often the daemon notes it's alive, so a reboot can be dated (#78)
 RECENT = 86400.0  # how far back `queue --all` looks
@@ -172,6 +173,12 @@ def _room_for(step: int, spare: int, keep: int) -> bool:
     """Whether the machine has room for one more step beyond what dibs planned: after it, at least
     another step and `keep` still free (#228, #249)."""
     return spare - step >= max(step, keep)
+
+
+def _inside(path: str, folder: str) -> bool:
+    """Whether `path` is `folder` or a folder inside it."""
+    path, folder = os.path.normpath(path), os.path.normpath(folder)
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
 
 
 def _limit(job: Job) -> int:
@@ -694,6 +701,47 @@ class Daemon:
         self.schedule()
         return {"ok": True, "momentum": grant}
 
+    def _hold(self, now: float) -> dict | None:
+        """The user's hold on queued jobs, if it hasn't run out (#342)."""
+        hold = json.loads(self.store.get_meta("hold") or "null")
+        return hold if hold and now < hold["until"] else None
+
+    @staticmethod
+    def _on_hold(job: Job, hold: dict | None) -> bool:
+        """Whether the hold keeps this queued job waiting: it runs in none of the hold's folders."""
+        return hold is not None and not any(_inside(job.cwd, f) for f in hold["folders"])
+
+    def hold(self, req: dict) -> dict:
+        """Hold every queued job outside some folders, at the user's request (#342), so one agent's work runs
+        first: running jobs finish, and held jobs keep their places and start when the hold ends. Actions:
+        show, hold (which replaces the current one), end."""
+        now = self.clock()
+        current = self._hold(now)
+        action = req.get("action") or "show"
+        if action == "show":
+            return {"ok": True, "hold": current}
+        if action == "end":
+            self.store.set_meta("hold", "null")
+            if current:
+                self._event("hold", {**current, "ended": now}, now)
+                log.info("hold ended")
+            self.schedule()
+            return {"ok": True, "hold": None}
+        folders, why, seconds = req.get("folders"), (req.get("why") or "").strip(), req.get("seconds")
+        if not isinstance(folders, list) or not folders or not all(isinstance(f, str) and os.path.isabs(f) for f in folders):
+            return _rejected("name the folders whose queued jobs may start, as absolute paths")
+        if not why:
+            return _rejected("say why in a sentence, and that the user asked for it")
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 60 <= seconds <= HOLD_MAX:
+            return _rejected("a hold lasts from a minute to 24 hours")
+        hold = {"folders": [os.path.normpath(f) for f in folders], "since": now, "until": now + float(seconds), "why": why}
+        self.store.set_meta("hold", json.dumps(hold))
+        self._event("hold", hold, now)
+        log.info("hold until %s: only queued jobs in %s start: %s",
+                 time.strftime("%H:%M", time.localtime(hold["until"])), ", ".join(hold["folders"]), why)  # fmt: skip
+        self.schedule()
+        return {"ok": True, "hold": hold}
+
     def _owed(self, session: str, now: float) -> float:
         """What the session's previous job left it (see model.next_owed), if it was within OWED_FOR."""
         entry = json.loads(self.store.get_meta(f"owed:{session}") or "{}")
@@ -841,6 +889,7 @@ class Daemon:
             "capacity": self._capacity(),
             "guard": {"mode": self.config.guard, "stopped": stopped, "outside": self.outside},
             "momentum": self._momentum(now),
+            "hold": self._hold(now),  # #342
             # What programs outside dibs use, for dibs top (#120); the RAM is what _plan just subtracted.
             "outside": {"cpus": self._outside_cpu, "mem": self._shown_outside_mem, "vram": dict(self._outside_vram)},
             "load": {"every": LOAD_EVERY, "cores": self._load_history()},
@@ -966,6 +1015,8 @@ class Daemon:
                 return {"ok": True}
             if op == "momentum":
                 return self.momentum(request)
+            if op == "hold":
+                return self.hold(request)
             if op == "shutdown":
                 if self._stop is not None:
                     self._stop.set()
@@ -1003,6 +1054,7 @@ class Daemon:
     def _plan(self, now: float) -> tuple[Plan, list[Job], list[Job]]:
         running = self.store.jobs([State.RUNNING])
         queued = self.store.jobs([State.QUEUED])
+        hold = self._hold(now)  # held jobs aren't planned: they neither start nor hold back the rest (#342)
         borrowing = self._borrowing()
         outside_mem = self._shown_outside_mem = self._outside_mem(now, running)  # dibs top draws it (#120)
         planned = {j.id: self._planned_mem(j, now) for j in running} if borrowing else {}
@@ -1025,7 +1077,7 @@ class Daemon:
             # they held: nothing holds a job that renders to its reservation (#173, #183).
             [Queued(j.id, replace(j.request, vram=j.history_vram), j.tag, j.submitted, asked_vram=j.request.vram)
              if j.history_vram and j.request.gpus and j.history_vram > j.request.vram
-             else Queued(j.id, j.request, j.tag, j.submitted) for j in queued],
+             else Queued(j.id, j.request, j.tag, j.submitted) for j in queued if not self._on_hold(j, hold)],
             now,
             outside_mem=outside_mem,
             outside_top=(lambda h: (h[0]["name"], h[0]["ram"]) if h else None)(self._ram_holders(now)[0]),
@@ -2901,6 +2953,8 @@ class Daemon:
             view["igpu_busy"] = self._igpu_busy[job.id]
         if job.state == State.QUEUED:
             p = current.predictions.get(job.id)
+            if self._on_hold(job, hold := self._hold(now)):  # #342
+                view["held"] = {"until": hold["until"], "why": hold["why"]}
             view.update(
                 position=p.position if p else None,
                 predicted_start=p.start if p else None,

@@ -137,6 +137,16 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("--why", help="what is going better than expected, and that the user agreed")
     m.add_argument("--end", action="store_true", help="end it now")
 
+    h = sub.add_parser(
+        "hold", help="hold every queued job outside some folders, only when the user asks: running jobs finish",
+        description="Only when the user asks: while a hold lasts, only queued jobs in these folders (or folders inside "
+        "them) start. Running jobs finish, and held jobs keep their places and start when it ends.",
+    )  # fmt: skip
+    h.add_argument("folders", nargs="*", help="the folders whose queued jobs may start")
+    h.add_argument("--for", dest="duration", type=_duration, metavar="DURATION", help="hold for this long, like 6h (at most 24h)")
+    h.add_argument("--why", help="why, and that the user asked for it")
+    h.add_argument("--end", action="store_true", help="end the hold now")
+
     q = sub.add_parser("queue", aliases=["q"], help="running and queued jobs, with predicted start times")
     q.add_argument("--all", action="store_true", help="also show jobs that finished in the last day")
     q.add_argument("--mine", action="store_true", help="only this session's jobs")
@@ -315,6 +325,24 @@ def cmd_run(args, paths: Paths, command: list[str]) -> int:
     if finished["state"] != "done":
         print(f"dibs: {render.finished_line(finished)}", file=sys.stderr)
     return render.exit_code(finished)
+
+
+def cmd_hold(args, paths: Paths, _) -> int:
+    client = dc.Client(paths)
+    if args.end:
+        client.call("hold", action="end")
+        print(render.render_hold(None, time.time()))
+        return 0
+    if not args.folders:
+        print(render.render_hold(client.call("hold", action="show")["hold"], time.time()))
+        return 0
+    if args.duration is None or not args.why:
+        print("dibs: say how long (--for 6h) and why (--why), and only when the user asked for the hold", file=sys.stderr)
+        return 2
+    hold = client.call("hold", action="hold", folders=[os.path.abspath(f) for f in args.folders],
+                       seconds=args.duration, why=args.why)["hold"]  # fmt: skip
+    print(render.render_hold(hold, time.time()))
+    return 0
 
 
 def cmd_momentum(args, paths: Paths, _) -> int:
@@ -680,6 +708,7 @@ HANDLERS = {
     "queue": cmd_queue,
     "q": cmd_queue,
     "momentum": cmd_momentum,
+    "hold": cmd_hold,
     "show": cmd_show,
     "status": cmd_show,
     "wait": cmd_wait,
