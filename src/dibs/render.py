@@ -153,6 +153,8 @@ def render_submit(job: dict, now: float) -> str:
     name, job_id = f"Job {job['id']} ({job['name']})", job["id"]
     if job["state"] == "running":
         head = f"{name} started.{_sizing(job)}"
+    elif job["state"] == "queued" and job.get("held"):  # #342
+        head = f"{name} queued, {_held(job, now)}. It keeps its place."
     elif job["state"] == "queued" and job.get("predicted_start") is None:
         head = f"{name} queued, but it can't run on this machine as it is: {job['waiting_for']}"
     elif job["state"] == "queued":
@@ -200,6 +202,8 @@ def _when_cell(job: dict, now: float) -> str:
             cell += f"; GPU idle {format_duration(idle)}, holding {format_size(job.get('gpu_idle_held') or 0)}"
         return cell
     if state == "queued":
+        if job.get("held"):  # #342
+            return f"held until {clock(job['held']['until'], now)}"
         if job.get("predicted_start") is None:
             return f"can't run here: {job['waiting_for']}"
         if job["predicted_start"] <= now + 0.5:
@@ -248,6 +252,18 @@ def render_momentum(grant: dict | None, now: float) -> str:
     return f"Momentum: {grant['label']} until {when(grant['until'], now)}: {grant['why']}"
 
 
+def render_hold(hold: dict | None, now: float) -> str:
+    """The user's hold on queued jobs (#342)."""
+    if not hold:
+        return "No hold: every queued job may start."
+    folders = ", ".join(_home(f) for f in hold["folders"])
+    return f"Holding queued jobs until {clock(hold['until'], now)}: only those in {folders} start. {hold['why']}"
+
+
+def _held(job: dict, now: float) -> str:
+    return f"held until {clock(job['held']['until'], now)}: {job['held']['why']}"
+
+
 def render_queue(snapshot: dict, *, color: bool) -> str:
     now = snapshot["now"]
     header = ["JOB", "STATE", "SESSION", "NAME", "CPU", "RAM", "VRAM", "EST", "WHEN"]
@@ -285,6 +301,8 @@ def render_queue(snapshot: dict, *, color: bool) -> str:
         lines.append("Nothing running or queued.")
     if momentum := snapshot.get("momentum"):  # #94
         lines += ["", render_momentum(momentum, now)]
+    if hold := snapshot.get("hold"):  # #342
+        lines += ["", render_hold(hold, now)]
     extra = guard_lines(snapshot.get("guard", {}), now)
     if extra:
         lines += ["", *extra]
@@ -303,7 +321,9 @@ def render_show(job: dict, now: float) -> str:
         ("asks for", asks_for(job["request"]) + (", with the machine to itself" if job["request"].get("exclusive") else "")),
     ]
     if state == "queued":
-        if job.get("predicted_start") is None:
+        if job.get("held"):  # #342
+            rows.append(("waiting", _held(job, now)))
+        elif job.get("predicted_start") is None:
             rows.append(("can't run", job["waiting_for"]))
         else:
             if job.get("after"):
@@ -847,14 +867,16 @@ def _sections(snapshot: dict, width: int, names: dict) -> tuple[list[_Line], lis
     def waiting_row(job: dict) -> _Line:
         line = _job_columns(job, "○", several, name_w)
         start = job.get("predicted_start")
-        if start is None:
+        if job.get("held"):  # #342
+            line.add("held".ljust(_WHEN_W) + "  ", None)
+        elif start is None:
             line.add("can't run".ljust(_WHEN_W) + "  ", None)
         else:
             line.add(("starting" if start <= now + 0.5 else f"after #{job['after']['id']}" if job.get("after")
                       else f"starts in {format_duration(start - now)}").ljust(_WHEN_W) + "  ", None)  # fmt: skip
             x0, x1 = x(start), min(timeline, max(x(start) + 1, x(job["predicted_end"])))
             line.add(" " * x0).add("━" * (x1 - x0), _job_color(job["id"]))
-        why = _short_reason(job)
+        why = _held(job, now) if job.get("held") else _short_reason(job)
         shown = _Line((why, None)).fit(max(0, inner - len(line) - 2))
         if why and len(shown) >= min(len(why), _REASON_MIN):  # enough of it, or none
             line.add("  " + why, "2")
