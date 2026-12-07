@@ -8,6 +8,7 @@ from conftest import capacity, run_until
 from test_daemon import PY, finished, job, submit
 from test_notice_cost import _decoded
 
+from dibs.daemon import OVER_ASK_LOOK
 from dibs.model import State
 from dibs.units import GiB, MiB
 
@@ -85,6 +86,29 @@ def test_what_a_job_held_in_swap_counts_as_what_it_used(make_daemon, tmp_path):
                                "of run.sh peaked at 600M at most: --mem 768M would do."), told["message"]
 
 
+def test_a_run_cancelled_after_a_minute_or_more_holds_back_ram_advice_under_its_peak(make_daemon, tmp_path):
+    # #351, the runs seen on 12-07, oldest first: cancelled after 122 s at 4.08G of 3G (its agent was told
+    # "--mem 3.5G or more"), done in 15 s at 1.02G, two failed starts, then done at 2.93G and 2.89G of 6G. The
+    # agent was then told "--mem 3G would do" too. A run that long shows what the script needs (#280), and
+    # 4.08G is over half of 6G; the two failed starts mustn't push it out of reach.
+    d, now = _blocked(make_daemon, tmp_path)
+    _ran(d, tmp_path, [_run(int(4.08 * GiB), ran=122.0, state=State.CANCELLED), _run(int(1.02 * GiB), ran=15.0),
+                       _run(70 * MiB, ran=2.0, state=State.FAILED)], mem=3 * GiB)
+    last = _ran(d, tmp_path, [_run(90 * MiB, ran=2.0, state=State.FAILED), _run(int(2.93 * GiB), ran=67.0),
+                              _run(int(2.89 * GiB), ran=181.0)], mem=6 * GiB)
+    d._advise_used(last, now[0])
+    assert _advice(d) == []
+
+
+def test_a_run_cancelled_within_a_minute_doesnt_hold_back_ram_advice(make_daemon, tmp_path):
+    # It peaked at about what its program takes to start (#280), so it says nothing about the script's need.
+    d, now = _blocked(make_daemon, tmp_path)
+    last = _ran(d, tmp_path, [_run(GiB, ran=20.0, state=State.CANCELLED), _run(), _run(), _run()], mem=2 * GiB)
+    d._advise_used(last, now[0])
+    (told,) = _advice(d)
+    assert told["message"].endswith("The last 3 runs of run.sh peaked at 400M at most: --mem 512M would do."), told
+
+
 def test_a_job_of_two_cpus_is_told_only_when_one_would_do(make_daemon, tmp_path):
     # Review of #336: a single-threaded program keeps about one of two CPUs busy, and "--cpus 2" is no advice.
     d, now = _blocked(make_daemon, tmp_path)
@@ -136,8 +160,9 @@ def test_another_session_isnt_told(make_daemon, tmp_path):
 
 
 def test_the_advice_reads_as_little_after_a_busy_day_as_after_a_quiet_one(make_daemon, tmp_path, monkeypatch):
+    # It reads a script's OVER_ASK_LOOK newest runs at most, however many there are (#351).
     d, now = _blocked(make_daemon, tmp_path)
-    quiet = _ran(d, tmp_path, [_run()] * 5)
+    quiet = _ran(d, tmp_path, [_run()] * OVER_ASK_LOOK)
     few = _decoded(monkeypatch, lambda: d._advise_used(quiet, now[0]))
     busy = _ran(d, tmp_path, [_run()] * 40)
     many = _decoded(monkeypatch, lambda: d._advise_used(busy, now[0] + 7200))
