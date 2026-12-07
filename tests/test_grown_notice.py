@@ -5,7 +5,7 @@ than it asked for (#336)."""
 import time
 
 from conftest import run_until
-from test_daemon import PY, finished, job, submit
+from test_daemon import PY, _job_holding, finished, job, submit
 
 from dibs.units import GiB, MiB
 
@@ -72,6 +72,35 @@ def test_a_job_whose_pages_went_to_swap_under_its_request_isnt_told(make_daemon,
     d._held, d._swap = {j: int(1.5 * GiB)}, {j: 300 * MiB}
     d._tell_grown(d.clock())
     assert _advice(d, cwd=str(tmp_path)) == []
+    go.touch()
+    run_until(d, lambda: finished(d, j))
+
+
+def _scope_says(stat, ram, swap, cached):
+    """The job's scope: RAM it holds, its swap, and how much of that swap is also in RAM, as swap cache."""
+    stat.write_text(f"anon {ram}\nshmem 0\nswapcached {cached}\n")
+    (stat.parent / "memory.swap.current").write_text(f"{swap}\n")
+
+
+def test_swap_cache_counted_in_both_ram_and_swap_isnt_a_spill(make_daemon, tmp_path, monkeypatch):
+    # #354, 12-05: a job held 1.09G of its 1.2G, then 0.84G with 0.44G in swap, then 0.69G with 0.30G. The kernel
+    # charges a page in the swap cache to RAM and to swap alike: pages read back keep their swap slots.
+    d = make_daemon()
+    j, stat, go = _job_holding(d, tmp_path, monkeypatch, int(1.2 * GiB), session="s1")
+    _scope_says(stat, ram=int(0.84 * GiB), swap=int(0.44 * GiB), cached=int(0.3 * GiB))
+    d.tick()
+    assert _advice(d, cwd=str(tmp_path)) == []
+    go.touch()
+    run_until(d, lambda: finished(d, j))
+
+
+def test_a_job_at_its_limit_with_swap_past_its_swap_cache_is_told_what_it_spilled(make_daemon, tmp_path, monkeypatch):
+    d = make_daemon()
+    j, stat, go = _job_holding(d, tmp_path, monkeypatch, 2 * GiB, session="s1")
+    _scope_says(stat, ram=2 * GiB, swap=600 * MiB, cached=100 * MiB)
+    d.tick()
+    (told,) = _advice(d, cwd=str(tmp_path))
+    assert "holds 2.5G so far, 500M of it spilled into swap: --mem 2.5G or more would size its next run." in told, told
     go.touch()
     run_until(d, lambda: finished(d, j))
 

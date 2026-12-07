@@ -357,6 +357,12 @@ def swap_in_use(cgroup_path: str) -> int | None:
     return int(text) if text.isdigit() else None
 
 
+def swap_cached(cgroup_path: str) -> int:
+    """What of a cgroup's swap is in its RAM too, as swap cache (memory.stat's swapcached): the kernel charges
+    those pages to both, so what it holds plus its swap counts them twice (#354). 0 where it isn't shown."""
+    return keyed_numbers(_read(f"{CGROUP_ROOT}{cgroup_path}/memory.stat")).get("swapcached", 0)
+
+
 def memory_stall(cgroup_path: str) -> tuple[float, float] | None:
     """The share of the last 10 s in which some, and all, of a cgroup's running processes waited for
     memory, in percent (its PSI "some" and "full" avg10), or None where it can't be read (#257)."""
