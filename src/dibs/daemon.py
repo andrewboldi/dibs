@@ -132,6 +132,7 @@ HOLDERS_EVERY = 10.0  # seconds: what holds RAM outside dibs is read this often 
 ADVISE_RUNS = 5  # runs of a script it takes to say how it uses what it asks for (#169)
 OVER_ASK_RUNS = 3  # runs that finished well, the job's own too, that must agree it asked for far too much (#336)
 OVER_ASK_CPU_RAN = 120.0  # seconds: a shorter run says little about how many CPUs it keeps busy (#336)
+OVER_ASK_LOOK = 15  # a script's newest runs the over-ask rule reads, so failed starts don't hide a run's RAM (#351)
 LONGEST_RUNS = 3  # earlier runs like a job it takes to expect an overrun as long as the longest (#227)
 SHOWS_RAM_AFTER = 60.0  # seconds: a run that failed or was cancelled sooner doesn't show what its command needs (#280)
 GROWN_TELL = 1.0  # a job holding more than this many times its RAM request has its session told (#251, #336)
@@ -2779,22 +2780,26 @@ class Daemon:
         its script's last runs used (#336): agents set their own requests, and trim them only if they hear.
         RAM: each run peaked under half the request, and 1G or more under it. CPUs: of 2 or more asked for,
         each run of 2 minutes or more kept under half of them busy. It takes OVER_ASK_RUNS runs that finished
-        well, this one too. Each kind at most once an hour per script."""
+        well, this one too. For RAM, the script's runs that ended otherwise count too when they show what it
+        needs (#280), so a run cancelled after two minutes above half the request holds the advice back (#351).
+        Each kind at most once an hour per script."""
         script = script_of(job.argv)
-        earlier = (self.store.earlier_runs_of_script(job.cwd, script, limit=ADVISE_RUNS) if script
-                   else self.store.earlier_runs(job.cwd, job.argv, limit=ADVISE_RUNS))  # fmt: skip
-        runs = [job, *(r for r in earlier if r.id != job.id and r.state == State.DONE
+        recent = (self.store.earlier_runs_of_script(job.cwd, script, limit=OVER_ASK_LOOK) if script
+                  else self.store.earlier_runs(job.cwd, job.argv, limit=OVER_ASK_LOOK))  # fmt: skip
+        runs = [job, *(r for r in recent[:ADVISE_RUNS] if r.id != job.id and r.state == State.DONE
                        and r.started is not None and r.ended is not None)][:ADVISE_RUNS]  # fmt: skip
         if len(runs) < OVER_ASK_RUNS:
             return
         req, said = job.request, []
         name = script_name(job.argv) or os.path.basename(job.argv[0])
         # What it held in swap counts: its --mem holds that too (#257), and pages moved there under pressure
-        # aren't in its RAM peak.
-        peaks = [None if r.peak_mem is None else r.peak_mem + (r.peak_swap or 0) for r in runs]
+        # aren't in its RAM peak. Its newest runs that show what it needs, looked for past failed starts (#351).
+        counted = {r.id for r in runs}
+        shown = [job, *(r for r in recent if r.id != job.id and (r.id in counted or _shows_ram(r)))][:ADVISE_RUNS]
+        peaks = [None if r.peak_mem is None else r.peak_mem + (r.peak_swap or 0) for r in shown]
         if None not in peaks and max(peaks) < req.mem / 2 and req.mem - max(peaks) >= GiB:
             said.append(("ram_over", f"Job {job.id} ({job.title or job.name}) peaked at {format_size(peaks[0])} of the "
-                         f"{format_size(req.mem)} RAM it asked for. The last {len(runs)} runs of {name} peaked at "
+                         f"{format_size(req.mem)} RAM it asked for. The last {len(shown)} runs of {name} peaked at "
                          f"{format_size(max(peaks))} at most: --mem {format_size(suggest_mem(max(peaks)))} would do."))  # fmt: skip
         ran = [r.ended - r.started - (r.asleep or 0.0) for r in runs]
         if req.cpus >= 2 and all(t >= OVER_ASK_CPU_RAN and r.cpu_seconds is not None for t, r in zip(ran, runs)):
