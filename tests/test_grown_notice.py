@@ -51,6 +51,31 @@ def test_a_job_just_past_its_request_is_told_what_it_holds_so_far(make_daemon, t
     run_until(d, lambda: finished(d, j))
 
 
+def test_a_job_spilling_into_swap_past_its_request_is_told_once_with_the_mem_to_ask(make_daemon, tmp_path):
+    # #350, 12-07: a job held 11.9G against its 12G request and spilled up to 4.7G more into swap (#257),
+    # the window's only memory pressure, and its agent heard nothing: the notice compared only its RAM.
+    d, j, go = _running(make_daemon, tmp_path, int(2.4 * GiB))
+    d._held, d._swap = {j: int(2.3 * GiB)}, {j: 400 * MiB}
+    d._tell_grown(d.clock())
+    (told,) = _advice(d, cwd=str(tmp_path))
+    assert told == (f"Job {j} (sweep) asked for 2.4G of RAM and holds 2.7G so far, 400M of it spilled into swap: "
+                    "--mem 3G or more would size its next run."), told
+    d._tell_grown(d.clock())
+    assert _advice(d, cwd=str(tmp_path)) == []  # once
+    go.touch()
+    run_until(d, lambda: finished(d, j))
+
+
+def test_a_job_whose_pages_went_to_swap_under_its_request_isnt_told(make_daemon, tmp_path):
+    # The machine short of memory moves pages of every job to swap; this one still holds less than it asked.
+    d, j, go = _running(make_daemon, tmp_path, 2 * GiB)
+    d._held, d._swap = {j: int(1.5 * GiB)}, {j: 300 * MiB}
+    d._tell_grown(d.clock())
+    assert _advice(d, cwd=str(tmp_path)) == []
+    go.touch()
+    run_until(d, lambda: finished(d, j))
+
+
 def test_a_job_holding_its_request_isnt_told(make_daemon, tmp_path):
     d, j, go = _running(make_daemon, tmp_path, 2 * GiB)
     d._held = {j: 2 * GiB}

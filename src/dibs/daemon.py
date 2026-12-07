@@ -1695,10 +1695,13 @@ class Daemon:
     def _tell_grown(self, now: float) -> None:
         """Tell a job's session, once, as soon as the job holds more RAM than it asked for (#251, #336).
         Growing (#155, #182, #228, #249) spared it the kill, whose reason said what --mem to ask, and its
-        next run may find no room to grow. As request advice: once, at a command from the job's own
-        folder (#221) or, half an hour on, from any (#306), at most once an hour per script."""
+        next run may find no room to grow. What it holds in swap counts, as its --mem holds that too: a job
+        at its limit spills into swap instead (#257, #350). As request advice: once, at a command from the
+        job's own folder (#221) or, half an hour on, from any (#306), at most once an hour per script."""
         for job in self.store.jobs([State.RUNNING]):
-            held = self._held.get(job.id)
+            ram = self._held.get(job.id)
+            swap = self._swap.get(job.id) or 0
+            held = None if ram is None else ram + swap
             if held is None or job.grew_told or held <= GROWN_TELL * job.request.mem:
                 continue
             job.grew_told = True
@@ -1711,8 +1714,10 @@ class Daemon:
             ask = suggest_mem(max(held, job.peak_mem or 0))
             # Told at the first sample past its request (#336), while it may still be growing: what it holds
             # so far is a floor.
+            how = ["grown into RAM the machine had free"] if ram > job.request.mem else []
+            how += [f"{format_size(swap)} of it spilled into swap"] if swap else []  # #350
             message = (f"Job {job.id} ({job.name}) asked for {format_size(job.request.mem)} of RAM and holds "
-                       f"{format_size_against(held, job.request.mem)} so far, grown into RAM the machine had free: "
+                       f"{format_size_against(held, job.request.mem)} so far, {' and '.join(how)}: "
                        f"--mem {format_size(ask)} or more would size its next run.")  # fmt: skip
             self._event("advice", {"session": job.session, "job": job.id, "message": message}, now)
 
