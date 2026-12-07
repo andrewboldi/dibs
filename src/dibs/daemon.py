@@ -370,6 +370,7 @@ class Daemon:
         self._recent_held: dict[int, deque[tuple[float, int]]] = {}  # job id -> (time, held), RECENT_PEAK of them
         self._watching: dict[int, float] = {}  # job id -> when this daemon first read its memory
         self._swap: dict[int, int] = {}  # job id -> what it held in swap at this tick's sample (#257)
+        self._swap_cached: dict[int, int] = {}  # job id -> how much of that swap is in its RAM too, as swap cache (#354)
         self._at_limit: set[int] = set()  # jobs holding about as much RAM as their scope allows, this tick
         self._limit_hits: dict[int, int] = {}  # job id -> times its memory reached its own limit, at the last look
         self._pressing: dict[int, tuple[float, float]] = {}  # job id -> its own stall (some, full), when it
@@ -1416,6 +1417,7 @@ class Daemon:
         its reservation. Also what it holds in swap, which the plan counts with it, so pages the kernel
         moved there don't look like free RAM, and how much a job at its own limit waits on memory (#257)."""
         self._held, self._swap, self._at_limit, self._pressing = {}, {}, set(), {}  # this tick's samples only
+        self._swap_cached = {}
         now = self.clock()
         running = self.store.jobs([State.RUNNING])
         for gone in set(self._recent_held) - {j.id for j in running}:
@@ -1437,6 +1439,7 @@ class Daemon:
             stall = None
             if held is not None:
                 self._held[job.id], self._swap[job.id] = held[0], swap
+                self._swap_cached[job.id] = procs.swap_cached(cg) if cg and swap else 0
                 self._watching.setdefault(job.id, now)
                 samples = self._recent_held.setdefault(job.id, deque())
                 samples.append((now, held[0] + swap))
@@ -1696,11 +1699,12 @@ class Daemon:
         """Tell a job's session, once, as soon as the job holds more RAM than it asked for (#251, #336).
         Growing (#155, #182, #228, #249) spared it the kill, whose reason said what --mem to ask, and its
         next run may find no room to grow. What it holds in swap counts, as its --mem holds that too: a job
-        at its limit spills into swap instead (#257, #350). As request advice: once, at a command from the
-        job's own folder (#221) or, half an hour on, from any (#306), at most once an hour per script."""
+        at its limit spills into swap instead (#257, #350). Not the swap cache, which is in both (#354). As
+        request advice: once, at a command from the job's own folder (#221) or, half an hour on, from any
+        (#306), at most once an hour per script."""
         for job in self.store.jobs([State.RUNNING]):
             ram = self._held.get(job.id)
-            swap = self._swap.get(job.id) or 0
+            swap = max(0, (self._swap.get(job.id) or 0) - self._swap_cached.get(job.id, 0))
             held = None if ram is None else ram + swap
             if held is None or job.grew_told or held <= GROWN_TELL * job.request.mem:
                 continue
