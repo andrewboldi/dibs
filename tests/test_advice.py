@@ -106,6 +106,36 @@ def test_runs_of_the_same_script_in_the_sessions_other_folders_count(make_daemon
     run_until(d, lambda: finished(d, holder) and finished(d, waiting))
 
 
+def test_jobs_running_fresh_copies_of_a_script_are_told_its_advice_once_an_hour(make_daemon, tmp_path):
+    # Issue #356: a session ran each commit's gate from a fresh copy of its code, from one folder, and was told
+    # the same GPU-memory advice three times in 16 minutes, once for each copy's path.
+    d = make_daemon()
+    copies = []
+    for sha in ("old", "a", "b", "c"):
+        (tmp_path / "snap" / sha).mkdir(parents=True)
+        copies.append(_script(tmp_path / "snap" / sha))
+    _runs(d, tmp_path, copies[0], 2, request={"gpus": 1, "vram": 6 * GiB}, peak_vram=int(7.2 * GiB),
+          start=time.time() - 86400)  # fmt: skip
+    ids = [submit(d, tmp_path, [PY, str(copy), "9"], vram=6 * GiB, session="s1") for copy in copies[1:]]
+    (told,) = _advice(d)
+    assert f"Job {ids[0]} asks for 6G of GPU memory" in told and "the last 2 runs of train.py held up to 7.2G" in told
+    run_until(d, lambda: all(finished(d, i) for i in ids))
+
+
+def test_scripts_of_one_name_with_runs_in_their_own_folders_are_told_apart(make_daemon, tmp_path):
+    # Two projects of one session, each with its own train.py and its own runs: each is told its own advice.
+    d = make_daemon()
+    ids = []
+    for folder in ("one", "two"):
+        (tmp_path / folder).mkdir()
+        script = _script(tmp_path / folder)
+        _runs(d, tmp_path / folder, script, 2, request={"gpus": 1, "vram": 6 * GiB}, peak_vram=int(7.2 * GiB))
+        ids.append(submit(d, tmp_path / folder, [PY, str(script), "9"], vram=6 * GiB, session="s1"))
+    told = _advice(d)
+    assert [m.split(" asks for")[0] for m in told] == [f"Job {i}" for i in ids]
+    run_until(d, lambda: all(finished(d, i) for i in ids))
+
+
 def test_gpu_memory_far_above_what_the_scripts_runs_held_is_told(make_daemon, tmp_path):
     d = make_daemon()
     script = _script(tmp_path)

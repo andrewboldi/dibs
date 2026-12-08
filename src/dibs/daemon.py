@@ -1939,8 +1939,11 @@ class Daemon:
             elif median > 2:
                 said.append(("estimate", f"The last {len(took)} runs of {name} took {times}, over twice their {est} "
                              "estimates: a longer --time keeps predictions right."))  # fmt: skip
+        # A fresh copy of the code is told as the script its evidence came from, by file name (#229), so a copy
+        # per commit doesn't bring the same advice back each time (#356).
+        fresh = script and not (by_command or by_script)
         for kind, message in said:
-            key = f"advised:{job.session}:{kind}:{script or ' '.join(job.argv)}"
+            key = f"advised:{job.session}:{kind}:{script_name(job.argv) if fresh else script or ' '.join(job.argv)}"
             if now - float(self.store.get_meta(key) or -math.inf) < ADVISE_EVERY:
                 continue
             self.store.set_meta(key, repr(now))
