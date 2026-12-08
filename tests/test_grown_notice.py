@@ -5,7 +5,7 @@ than it asked for (#336)."""
 import time
 
 from conftest import run_until
-from test_daemon import PY, _job_holding, finished, job, submit
+from test_daemon import PY, _job_holding, _launcher_finds, finished, job, submit
 
 from dibs.units import GiB, MiB
 
@@ -112,3 +112,65 @@ def test_a_job_holding_its_request_isnt_told(make_daemon, tmp_path):
     assert _advice(d, cwd=str(tmp_path)) == []
     go.touch()
     run_until(d, lambda: finished(d, j))
+
+
+def _told_then_grew(d, tmp_path, monkeypatch, ram, swap):
+    """A job that asked for 4G, its session told at 4.3G to ask for 4.5G, that went on to hold `ram` and `swap`."""
+    j, stat, go = _job_holding(d, tmp_path, monkeypatch, 4 * GiB, session="s1", name="gate")
+    _scope_says(stat, ram=int(4.3 * GiB), swap=0, cached=0)
+    d.tick()
+    (told,) = _advice(d, cwd=str(tmp_path))
+    assert "--mem 4.5G or more would size its next run" in told, told
+    _scope_says(stat, ram=ram, swap=swap, cached=0)
+    d.tick()
+    return j, go
+
+
+def test_a_job_that_kept_growing_after_its_session_was_told_is_told_what_it_held_by_the_end(make_daemon, tmp_path, monkeypatch):
+    # #359, 12-07: a job that asked for 8G was told "--mem 11G or more" at 10.1G and ended holding 18.7G of RAM and
+    # swap. Its agent's rerun asked for 11G, was told "--mem 12G or more" at 11.3G, and ended holding 20.2G.
+    d = make_daemon()
+    j, go = _told_then_grew(d, tmp_path, monkeypatch, ram=6 * GiB, swap=2 * GiB)
+    go.touch()
+    run_until(d, lambda: finished(d, j))
+    (again,) = _advice(d, cwd=str(tmp_path))
+    assert again == (f"Job {j} (gate) held up to 8G of RAM and swap before it ended, more than the --mem 4.5G dibs "
+                     "suggested while it grew: --mem 8G or more would size its next run."), again
+
+
+def test_a_job_that_ended_near_the_mem_its_session_was_told_isnt_told_again(make_daemon, tmp_path, monkeypatch):
+    # 5G, under a quarter past the 4.5G told: its next run at 4.5G spills a little into swap (#257).
+    d = make_daemon()
+    j, go = _told_then_grew(d, tmp_path, monkeypatch, ram=5 * GiB, swap=0)
+    go.touch()
+    run_until(d, lambda: finished(d, j))
+    assert _advice(d, cwd=str(tmp_path)) == []
+
+
+def test_a_job_killed_at_its_limit_after_growing_isnt_told_again(make_daemon, tmp_path, monkeypatch):
+    # Its reason says what --mem to ask, and its failure notice carries that.
+    d = make_daemon()
+    j, go = _told_then_grew(d, tmp_path, monkeypatch, ram=6 * GiB, swap=2 * GiB)
+    _launcher_finds(monkeypatch, j, oom_killed=True, hit_limit=True)
+    go.touch()
+    run_until(d, lambda: finished(d, j))
+    assert "; resubmit with --mem" in job(d, j).reason, job(d, j).reason
+    assert _advice(d, cwd=str(tmp_path)) == []
+
+
+def test_a_job_whose_notice_the_hourly_limit_held_back_isnt_told_at_its_end(make_daemon, tmp_path):
+    # Its session heard no --mem from it to correct: at most one notice an hour per script (#336).
+    d, first, go = _running(make_daemon, tmp_path, 4 * GiB)
+    second = submit(d, tmp_path, job(d, first).argv, mem=4 * GiB, session="s1", name="sweep")
+    run_until(d, lambda: job(d, second).started)
+    d._held = {first: int(4.3 * GiB), second: int(4.3 * GiB)}
+    d._tell_grown(d.clock())
+    assert len(_advice(d, cwd=str(tmp_path))) == 1
+    for i in (first, second):
+        j = job(d, i)
+        j.peak_mem = 8 * GiB
+        d.store.update_job(j)
+    go.touch()
+    run_until(d, lambda: finished(d, first) and finished(d, second))
+    (again,) = _advice(d, cwd=str(tmp_path))
+    assert again.startswith(f"Job {first} (sweep) held up to 8G"), again
