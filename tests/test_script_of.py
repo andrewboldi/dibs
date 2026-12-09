@@ -14,6 +14,20 @@ def test_a_test_runner_module_is_known_by_the_test_file_its_arguments_name():
     assert script_of(["pytest", "tests/test_heavy.py"]) == "tests/test_heavy.py"  # as it was
 
 
+def test_a_shell_script_given_a_script_to_run_is_known_by_the_script_it_runs():
+    # #364: one wrapper ran three programs whose runs peaked at 0.7G, 4.3G and 8.4G, and dibs counted
+    # them all as runs of the wrapper.
+    assert script_of(["/w/wrapper.sh", "abc123", "slots.py", "out/slots.jsonl", "--workers", "6"]) == "slots.py"
+    assert script_of(["bash", "wrapper.sh", "python", "tools/radius.py"]) == "tools/radius.py"
+    assert script_of(["bash", "outer.sh", "inner.sh", "go.py"]) == "go.py"
+    assert script_of(["bash", "wrapper.sh", "--", "bash", "-c", "cd w && python render.py"]) == "render.py"
+    assert script_of(["bash", "-c", "source env.sh && python train.py"]) == "train.py"
+    assert script_of(["bash", "wrapper.sh", "python", "-m", "pytest", "tests/test_a.py"]) == "tests/test_a.py"
+    assert script_of(["bash", "wrapper.sh", "python", "-m", "myproj.train"]) == "-m myproj.train"
+    assert script_of(["bash", "run.sh", "--fast"]) == "run.sh"  # given no script, it's the script
+    assert script_of(["python", "train.py", "--hook", "post.sh"]) == "train.py"  # a Python script isn't a wrapper
+
+
 def test_light_test_runs_dont_advise_a_heavy_one(make_daemon, tmp_path):
     from conftest import capacity, run_until
     from test_advice import _advice

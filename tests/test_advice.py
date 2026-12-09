@@ -51,6 +51,26 @@ def test_a_job_asking_no_more_ram_than_its_last_run_was_killed_at_is_told(make_d
     run_until(d, lambda: finished(d, new))
 
 
+def test_a_run_of_another_program_through_the_same_wrapper_isnt_told_of_a_kill(make_daemon, tmp_path):
+    # #364: a wrapper ran several programs. A run of one was killed at its 3G limit, and dibs told the next
+    # job of another program through the same wrapper, asking 3G, that the last run of its command had been.
+    d = make_daemon()
+    wrapper = tmp_path / "wrapper.sh"
+    wrapper.write_text("true\n")
+    run = ["bash", str(wrapper), "abc123"]
+    d.store.add_job(Job(id=0, name="run", argv=[*run, "radius.py", "radius.jsonl", "--workers", "6"], cwd=str(tmp_path),
+                        env={}, session="s1", request=Request(cpus=6, mem=3 * GiB, gpus=0, vram=0, time=600.0),
+                        session_label="w·s1", submitted=1e6, tag=1e6, state=State.FAILED, output="/dev/null",
+                        started=1e6, ended=1e6 + 33, exit_code=137, peak_mem=3 * GiB,
+                        reason="killed: went over its 3G RAM reservation; resubmit with --mem 6G"))  # fmt: skip
+    other = submit(d, tmp_path, [*run, "slots.py", "slots.jsonl"], mem=3 * GiB, session="s1")
+    assert _advice(d) == []
+    same = submit(d, tmp_path, [*run, "radius.py", "radius.jsonl", "--workers", "5"], mem=3 * GiB, session="s1")
+    (told,) = _advice(d)  # the same program with other arguments still is
+    assert f"Job {same} asks for 3G of RAM" in told and "killed at its 3G RAM limit" in told
+    run_until(d, lambda: finished(d, other) and finished(d, same))
+
+
 def test_a_job_waiting_for_ram_far_above_what_its_scripts_runs_used_is_told(make_daemon, tmp_path):
     # A game script asked for 5G per run while its runs peaked at about 1G, and its jobs waited for RAM.
     d = make_daemon(cap=capacity(mem=8 * GiB))

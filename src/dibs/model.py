@@ -312,8 +312,9 @@ _TEST_RUNNERS = ("pytest", "unittest")  # modules whose arguments pick what runs
 
 def script_of(argv: Sequence[str]) -> str | None:
     """The script a command runs: the first script path in it (also inside a shell's -c string), or
-    "-m module" for Python. Earlier runs of the same script with other arguments are a guide to
-    sizing the next one. None if there's no script, or a -c string doesn't parse."""
+    "-m module" for Python. A shell script given a script to run is a wrapper, and the script it's given
+    is what runs (#364). Earlier runs of the same script with other arguments are a guide to sizing the
+    next one. None if there's no script, or a -c string doesn't parse."""
     words = list(argv)
     for i, word in enumerate(argv):
         if word == "-c" and i + 1 < len(argv) and any(os.path.basename(w) in _SHELLS for w in argv[:i]):
@@ -322,6 +323,7 @@ def script_of(argv: Sequence[str]) -> str | None:
             except ValueError:
                 return None
             break
+    shell_script = None
     for i, word in enumerate(words):
         if word == "-m" and i + 1 < len(words):
             module = words[i + 1]
@@ -329,9 +331,11 @@ def script_of(argv: Sequence[str]) -> str | None:
                 named = (w.split("::")[0] for w in words[i + 2 :])
                 return next((w for w in named if w.endswith(_SCRIPT_SUFFIXES)), f"-m {module}")
             return f"-m {module}"
-        if word.endswith(_SCRIPT_SUFFIXES):
+        if word.endswith(".sh"):
+            shell_script = word
+        elif word.endswith(_SCRIPT_SUFFIXES):
             return word
-    return None
+    return shell_script
 
 
 def script_name(argv: Sequence[str]) -> str | None:
