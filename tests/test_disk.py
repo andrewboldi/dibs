@@ -175,7 +175,46 @@ def test_a_job_writing_so_fast_the_disk_would_fill_before_the_next_look_is_stopp
     _ticks(d, 961, 975, free, lambda t: 7 * GiB - free(t))
     stopped = job(d, j)
     assert stopped.stop_requested == 971.0, (stopped.stop_requested, stopped.stop_reason)
-    assert "it wrote 4G" in stopped.stop_reason and stopped.stop_reason.endswith("the disk had 3G free")
+    assert "it wrote 4G" in stopped.stop_reason and stopped.stop_reason.endswith("the disk had 3G free, falling 2G a second")
+    run_until(d, lambda: finished(d, j))
+
+
+def test_a_job_that_writes_one_big_file_in_a_second_isnt_stopped_while_the_disk_has_room(make_daemon, tmp_path):
+    # Issue #362: on 12-08 two jobs were stopped with 4.3G free. Each run of their scripts wrote a file of
+    # about 1.5G within a second, from 5.9G free, and wrote nothing more: 3 s at that rate is 4.6G, but
+    # the disk wasn't going to fill.
+    d = make_daemon()
+    j = submit(d, tmp_path, SLEEP, name="bench")
+    _feed(d, [(900.0, int(5.9 * GiB), {j: 0}), (960.0, int(5.9 * GiB), {j: 3 * GiB})])
+    free = lambda t: int(5.9 * GiB) if t < 971 else int(4.3 * GiB)
+    _ticks(d, 961, 1000, free, lambda t: 3 * GiB if t < 971 else int(4.5 * GiB))
+    assert job(d, j).stop_reason is None and job(d, j).state == State.RUNNING
+    d.cancel([j])
+    run_until(d, lambda: finished(d, j))
+
+
+def test_a_job_that_keeps_writing_that_fast_is_stopped_a_second_later_with_room_to_spare(make_daemon, tmp_path):
+    d = make_daemon()
+    j = submit(d, tmp_path, SLEEP, name="bench")
+    _feed(d, [(900.0, int(7.5 * GiB), {j: 0}), (960.0, int(5.9 * GiB), {j: int(1.6 * GiB)})])
+    free = lambda t: max(0, int(5.9 * GiB) - int(1.6 * GiB) * max(0, t - 970))
+    _ticks(d, 961, 975, free, lambda t: int(7.5 * GiB) - free(t))
+    stopped = job(d, j)
+    assert stopped.stop_requested == 972.0, (stopped.stop_requested, stopped.stop_reason)
+    assert stopped.stop_reason.endswith("the disk had 2.7G free, falling 1.6G a second"), stopped.stop_reason
+    run_until(d, lambda: finished(d, j))
+
+
+def test_a_job_writing_a_gigabyte_a_second_for_seconds_on_end_is_stopped_with_two_left(make_daemon, tmp_path):
+    # 2 s at its rate is the 2G left, but it has kept it up: within 3 s the disk would be full.
+    d = make_daemon()
+    j = submit(d, tmp_path, SLEEP, name="bench")
+    _feed(d, [(900.0, 6 * GiB, {j: 0}), (960.0, 5 * GiB, {j: GiB})])
+    free = lambda t: max(0, 5 * GiB - GiB * max(0, t - 970))
+    _ticks(d, 961, 976, free, lambda t: 6 * GiB - free(t))
+    stopped = job(d, j)
+    assert stopped.stop_requested == 973.0, (stopped.stop_requested, stopped.stop_reason)
+    assert stopped.stop_reason.endswith("the disk had 2G free, falling 1G a second"), stopped.stop_reason
     run_until(d, lambda: finished(d, j))
 
 
