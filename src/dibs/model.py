@@ -310,11 +310,17 @@ _SHELLS = ("sh", "bash", "zsh", "dash")
 _TEST_RUNNERS = ("pytest", "unittest")  # modules whose arguments pick what runs: their test files are the script (#209)
 
 
+def _expands(word: str) -> bool:
+    """Whether the shell would expand the word, by a variable, a command's output or a glob (#368)."""
+    return any(c in word for c in "$`*?[")
+
+
 def script_of(argv: Sequence[str]) -> str | None:
     """The script a command runs: the first script path in it (also inside a shell's -c string), or
     "-m module" for Python. A shell script given a script to run is a wrapper, and the script it's given
-    is what runs (#364). Earlier runs of the same script with other arguments are a guide to sizing the
-    next one. None if there's no script, or a -c string doesn't parse."""
+    is what runs (#364). A path the shell would expand names no one script, so it's passed over (#368).
+    Earlier runs of the same script with other arguments are a guide to sizing the next one. None if
+    there's no script, or a -c string doesn't parse."""
     words = list(argv)
     for i, word in enumerate(argv):
         if word == "-c" and i + 1 < len(argv) and any(os.path.basename(w) in _SHELLS for w in argv[:i]):
@@ -325,12 +331,14 @@ def script_of(argv: Sequence[str]) -> str | None:
             break
     shell_script = None
     for i, word in enumerate(words):
-        if word == "-m" and i + 1 < len(words):
+        if word == "-m" and i + 1 < len(words) and not _expands(words[i + 1]):
             module = words[i + 1]
             if module in _TEST_RUNNERS:  # it runs the tests its arguments name, as `pytest file.py` does (#209)
                 named = (w.split("::")[0] for w in words[i + 2 :])
-                return next((w for w in named if w.endswith(_SCRIPT_SUFFIXES)), f"-m {module}")
+                return next((w for w in named if w.endswith(_SCRIPT_SUFFIXES) and not _expands(w)), f"-m {module}")
             return f"-m {module}"
+        if _expands(word):
+            continue
         if word.endswith(".sh"):
             shell_script = word
         elif word.endswith(_SCRIPT_SUFFIXES):

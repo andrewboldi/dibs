@@ -14,6 +14,21 @@ def test_a_test_runner_module_is_known_by_the_test_file_its_arguments_name():
     assert script_of(["pytest", "tests/test_heavy.py"]) == "tests/test_heavy.py"  # as it was
 
 
+def test_a_script_path_the_shell_would_expand_isnt_a_script():
+    # #368: a loop's `tests/$t.py` was taken for a script, so every such loop in a folder counted as one
+    # script for sizing advice, whatever tests it ran. A variable, a command's output or a glob in the path
+    # names no one script.
+    assert script_of(["bash", "-c", "for t in a b; do python tests/$t.py > out_$t.log 2>&1; done"]) is None
+    assert script_of(["bash", "-c", "for t in a b; do python ${t}.py > log 2>&1; done"]) is None
+    assert script_of(["bash", "-c", "python `ls *.py | head -1`"]) is None
+    assert script_of(["bash", "-c", "python bench_?.py"]) is None
+    assert script_of(["bash", "-c", "for t in a b; do python tests/$t.py > o.log; done; python report.py"]) == "report.py"
+    assert script_of(["bash", "-c", "python -m pytest tests/$t.py"]) == "-m pytest"
+    assert script_of(["bash", "-c", "python -m $mod"]) is None
+    assert script_of(["bash", "-c", "bash run_$t.sh"]) is None
+    assert script_of(["python", "train.py", "--out", "run_$i.py"]) == "train.py"
+
+
 def test_a_shell_script_given_a_script_to_run_is_known_by_the_script_it_runs():
     # #364: one wrapper ran three programs whose runs peaked at 0.7G, 4.3G and 8.4G, and dibs counted
     # them all as runs of the wrapper.
