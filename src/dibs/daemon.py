@@ -137,6 +137,7 @@ OVER_ASK_LOOK = 15  # a script's newest runs the over-ask rule reads, so failed 
 LONGEST_RUNS = 3  # earlier runs like a job it takes to expect an overrun as long as the longest (#227)
 SHOWS_RAM_AFTER = 60.0  # seconds: a run that failed or was cancelled sooner doesn't show what its command needs (#280)
 GROWN_TELL = 1.0  # a job holding more than this many times its RAM request has its session told (#251, #336)
+GROWN_RETELL = 1.25  # a job that ended holding this many times the --mem its session was told while it grew is told again (#359)
 WAIT_RECHECK = 5.0  # a long-polling wait re-checks its jobs at least this often
 LOG_MAX = 5 * 1024 * 1024
 
@@ -1717,6 +1718,8 @@ class Daemon:
                 continue
             self.store.set_meta(key, repr(now))
             ask = suggest_mem(max(held, job.peak_mem or 0))
+            job.grew_told_mem = ask  # corrected at its end if it goes on to hold well past this (#359)
+            self.store.update_job(job)
             # Told at the first sample past its request (#336), while it may still be growing: what it holds
             # so far is a floor.
             how = ["grown into RAM the machine had free"] if ram > job.request.mem else []
@@ -2795,8 +2798,23 @@ class Daemon:
         self.store.update_job(job)
         self._terminated.discard(job.id)
         self._notify(job)
+        if job.stop_reason is None and not result.get("oom_killed"):  # a kill's or a stop's reason says what to ask
+            self._retell_grown(job, now)
         if job.state == State.DONE:
             self._advise_used(job, now)
+
+    def _retell_grown(self, job: Job, now: float) -> None:
+        """Tell a job's session again, as the job ends, when it held well past the --mem its session was told
+        while it grew (#359): told at its first sample past its request (#336), an agent sized its next run on
+        what the job held so far, and the job went on to hold far more. Its RAM and swap peaks count, as in a
+        run's other advice."""
+        told, held = job.grew_told_mem, (job.peak_mem or 0) + (job.peak_swap or 0)
+        if not told or held < GROWN_RETELL * told:
+            return
+        message = (f"Job {job.id} ({job.name}) held up to {format_size(held)} of RAM and swap before it ended, more than "
+                   f"the --mem {format_size(told)} dibs suggested while it grew: --mem {format_size(suggest_mem(held))} "
+                   "or more would size its next run.")  # fmt: skip
+        self._event("advice", {"session": job.session, "job": job.id, "message": message}, now)
 
     def _advise_used(self, job: Job, now: float) -> None:
         """Tell a job's session, when the job finished well, that it asked for far more RAM or CPUs than it and
