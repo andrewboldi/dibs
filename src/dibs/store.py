@@ -19,6 +19,10 @@ CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TE
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs (state);
 """
 _TERMINAL = tuple(str(s) for s in TERMINAL)
+# A job canceled while it waited never ran: it shows nothing of what its command needs, and counted among
+# the newest finished jobs, a batch cancel would push out the runs that do (#380).
+_RAN = "(state != ? OR json_extract(data, '$.started') IS NOT NULL)"
+_CANCELLED = str(State.CANCELLED)
 
 
 def _script(cwd: str, argv: list[str]) -> str | None:
@@ -129,8 +133,8 @@ class Store:
         """Finished runs of this command in this folder, newest first."""
         marks = ",".join("?" * len(_TERMINAL))
         rows = self._db.execute(
-            f"SELECT data FROM jobs WHERE command = ? AND state IN ({marks}) ORDER BY ended DESC, id DESC LIMIT ?",
-            (_command(cwd, argv), *_TERMINAL, limit),
+            f"SELECT data FROM jobs WHERE command = ? AND state IN ({marks}) AND {_RAN} ORDER BY ended DESC, id DESC LIMIT ?",
+            (_command(cwd, argv), *_TERMINAL, _CANCELLED, limit),
         ).fetchall()
         return [job_from_dict(json.loads(r[0])) for r in rows]
 
@@ -138,8 +142,8 @@ class Store:
         """Finished runs of this script in this folder, with any arguments, newest first."""
         marks = ",".join("?" * len(_TERMINAL))
         rows = self._db.execute(
-            f"SELECT data FROM jobs WHERE script = ? AND state IN ({marks}) ORDER BY ended DESC, id DESC LIMIT ?",
-            (json.dumps([cwd, script]), *_TERMINAL, limit),
+            f"SELECT data FROM jobs WHERE script = ? AND state IN ({marks}) AND {_RAN} ORDER BY ended DESC, id DESC LIMIT ?",
+            (json.dumps([cwd, script]), *_TERMINAL, _CANCELLED, limit),
         ).fetchall()
         return [job_from_dict(json.loads(r[0])) for r in rows]
 
@@ -148,9 +152,9 @@ class Store:
         that ended at or after `since`, newest first (#229)."""
         marks = ",".join("?" * len(_TERMINAL))
         rows = self._db.execute(
-            f"SELECT data FROM jobs WHERE script_name = ? AND state IN ({marks}) AND ended >= ? "
+            f"SELECT data FROM jobs WHERE script_name = ? AND state IN ({marks}) AND {_RAN} AND ended >= ? "
             "AND json_extract(data, '$.session') = ? ORDER BY ended DESC, id DESC LIMIT ?",
-            (name, *_TERMINAL, since, session, limit),
+            (name, *_TERMINAL, _CANCELLED, since, session, limit),
         ).fetchall()
         return [job_from_dict(json.loads(r[0])) for r in rows]
 

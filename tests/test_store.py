@@ -214,3 +214,17 @@ def test_a_sessions_runs_of_a_script_of_the_same_name_are_found_in_any_folder(tm
     assert [j.id for j in s.earlier_runs_in_session("s1", "train.py", since=60.0, limit=1)] == [2]
     assert [j.id for j in s.earlier_runs_in_session("s1", "-m pkg.run", since=0.0)] == [7]
     s.close()
+
+
+def test_a_job_canceled_while_it_waited_is_no_earlier_run(tmp_path):
+    # Issue #380: a sweep's jobs canceled while they waited were its script's newest finished jobs, and pushed the
+    # runs dibs sized the next sweep from out of the newest few. One canceled while it ran still counts.
+    s = Store(tmp_path / "dibs.db")
+    same = dict(cwd="/w", argv=["python", "train.py"])
+    s.add_job(make_job(state=State.DONE, started=50.0, ended=100.0, **same))  # 1
+    s.add_job(make_job(state=State.CANCELLED, started=150.0, ended=200.0, **same))  # 2: canceled while it ran
+    s.add_job(make_job(state=State.CANCELLED, ended=300.0, **same))  # 3: canceled while it waited
+    assert [j.id for j in s.earlier_runs("/w", ["python", "train.py"])] == [2, 1]
+    assert [j.id for j in s.earlier_runs_of_script("/w", "train.py")] == [2, 1]
+    assert [j.id for j in s.earlier_runs_in_session("s1", "train.py", since=0.0)] == [2, 1]
+    s.close()
