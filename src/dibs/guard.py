@@ -221,29 +221,78 @@ def _descends_from(pid: int, parents: Collection[tuple[int, int]]) -> bool:
     return False
 
 
+QUOTED_MAX = 300  # characters of a program's command line that a message quotes (#375)
+OPERATOR = frozenset("();<>|&")  # what a shell word made only of these is: an operator, not a word
+
+
+def _words(script: str) -> list[str] | None:
+    """A shell script's words and operators, split as a shell would, or None if it can't be read so."""
+    lex = shlex.shlex(script, posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    try:
+        return list(lex)
+    except ValueError:
+        return None
+
+
+def agent_command(argv: Sequence[str]) -> str | None:
+    """The command an agent ran, when `argv` is its CLI's shell wrapper around it: a shell's -c script
+    that ends `eval '<command>' < /dev/null && pwd -P >| <file>`, saving the folder the command left the
+    shell in, as Claude Code's Bash tool runs every command. A subshell the command forks keeps that
+    command line, and a notice once quoted all 3 KB of it, twice (#375). None for anything else."""
+    if len(argv) != 3 or argv[1] != "-c" or os.path.basename(argv[0]).lstrip("-") not in SHELLS:
+        return None
+    words = _words(argv[2]) or []
+    if words[-5:-1] != ["&&", "pwd", "-P", ">|"]:
+        return None
+    rest = words[:-5]
+    if rest[-2:] == ["<", "/dev/null"]:
+        rest = rest[:-2]
+    return rest[-1] if len(rest) >= 2 and rest[-2] == "eval" else None
+
+
+def _named(argv: Sequence[str]) -> tuple[str, str]:
+    """How a message names a program, and what it suggests queueing instead: the command the agent ran
+    when the program is its CLI's wrapper around one (#375), cut to QUOTED_MAX characters; and a command
+    `dibs run` can take as it is, through the agent's shell when it's more than one, or COMMAND when the
+    name had to be cut."""
+    if not argv:
+        return "this process", "COMMAND"
+    command = agent_command(argv)
+    if command is None:
+        named = queued = shlex.join(argv)
+    else:
+        words = _words(command)
+        one = words is not None and "\n" not in command and not any(w and set(w) <= OPERATOR for w in words)
+        named, queued = command, command if one else shlex.join([os.path.basename(argv[0]), "-c", command])
+    if len(named) > QUOTED_MAX:
+        return named[: QUOTED_MAX - 1] + "…", "COMMAND"
+    return named, queued
+
+
 def stop_message(pid: int, argv: Sequence[str], gpu_index: int, used: int | None, rss: int | None) -> str:
-    command = shlex.join(argv) if argv else "this process"
+    command, queued = _named(argv)
     usage = f"{format_size(used)} on GPU {gpu_index}" if used else f"GPU {gpu_index}"
     mem = format_size(suggest_size(rss)) if rss else "SIZE"
     vram = format_size(suggest_size(used)) if used else "SIZE"
     return (
         f"dibs: stopped `{command}` (pid {pid}): it used {usage} outside dibs.\n"
         "dibs: GPUs on this machine are shared through dibs. Run it as a job instead:\n"
-        f"dibs:   dibs run --cpus N --mem {mem} --vram {vram} --time ESTIMATE -- {command}\n"
+        f"dibs:   dibs run --cpus N --mem {mem} --vram {vram} --time ESTIMATE -- {queued}\n"
         "dibs: `dibs agent-help` explains how to choose N and ESTIMATE."
     )
 
 
 def ram_stop_message(pid: int, argv: Sequence[str], held: int, available: int, total: int) -> str:
     """What a program stopped for RAM leaves in its output: why, and how to keep it from happening again."""
-    command = shlex.join(argv) if argv else "this process"
+    command, queued = _named(argv)
     return (
         f"dibs: stopped `{command}` (pid {pid}): it held {format_size(held)} of RAM outside dibs while the "
         f"machine was running out of memory ({format_size(available)} of {format_size(total)} left).\n"
         "dibs: Programs outside dibs get no RAM set aside, so left running it would have stalled every program "
         "here until the kernel killed it, or something else.\n"
         "dibs: So it doesn't happen again, run it as a job: a job gets the RAM it reserves.\n"
-        f"dibs:   dibs run --cpus N --mem {format_size(suggest_size(held))} --time ESTIMATE -- {command}\n"
+        f"dibs:   dibs run --cpus N --mem {format_size(suggest_size(held))} --time ESTIMATE -- {queued}\n"
         "dibs: Run every step that may need more than a few GB of RAM through dibs, not only GPU work. "
         "`dibs agent-help` explains how to choose N, --mem and ESTIMATE."
     )
@@ -276,14 +325,14 @@ def stop_for_ram(pid: int, held: int, available: int, total: int) -> dict | None
 
 def heavy_message(pid: int, argv: Sequence[str], cores: int, seconds: float) -> str:
     """What an agent is told when a program in its terminal kept many cores busy outside dibs (#158)."""
-    command = shlex.join(argv) if argv else "this process"
+    command, queued = _named(argv)
     minutes = max(1, round(seconds / 60))
     return (
         f"dibs: `{command}` (pid {pid}) has kept about {cores} cores busy for "
         f"{'a minute' if minutes == 1 else f'{minutes} minutes'} outside dibs, in your terminal.\n"
         "dibs: CPU-heavy work goes through dibs, which gives it cores of its own: outside dibs it competes with "
         "jobs for theirs, and jobs come first. Next time, queue it:\n"
-        f"dibs:   dibs run --cpus {cores} --mem SIZE --time ESTIMATE -- {command}\n"
+        f"dibs:   dibs run --cpus {cores} --mem SIZE --time ESTIMATE -- {queued}\n"
         "dibs: `dibs agent-help` explains how to size a request."
     )
 
