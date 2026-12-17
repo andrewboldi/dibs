@@ -1957,10 +1957,11 @@ class Daemon:
                              f"{format_duration(now - (top.ended or now))} ago, held {format_size(max(held))}: dibs plans "
                              "it at that until it shows its own use."))  # fmt: skip
             elif held and max(held) > req.vram:
+                # An ask past the largest GPU is named "all", as the stop messages name it (#401).
                 said.append(("vram_low", f"Job {job.id} asks for {format_size(req.vram)} of GPU memory, and the last "
                              f"{len(held)} runs of {name} held up to {format_size(max(held))}: dibs plans it at that "
-                             f"until it shows its own use, and --vram {format_size(suggest_size(max(held)))} would ask "
-                             "for it."))  # fmt: skip
+                             f"until it shows its own use, and --vram {self._vram_text(suggest_size(max(held)))} would "
+                             "ask for it."))  # fmt: skip
         done = [r for r in runs if r.state == State.DONE and r.started is not None and r.ended is not None]
         if len(done) >= ADVISE_RUNS:
             took = [r.ended - r.started - (r.asleep or 0.0) for r in done[:ADVISE_RUNS]]
