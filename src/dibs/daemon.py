@@ -1947,21 +1947,23 @@ class Daemon:
                             line += (f" Job {f.id}, at {format_size(f.request.vram)}, failed after "
                                      f"{format_duration(f.ended - f.started - (f.asleep or 0.0))}.")  # fmt: skip
                         said.append(("vram_high", line))
-            held = [v for v in vram if v]
-            if held and max(held) > req.vram and elsewhere:
-                # The run it's planned from, named: it may be other code that shares the file's name, and asking for
-                # more would only raise the plan further (#389).
-                top = max((r for r in used if r.peak_vram), key=lambda r: r.peak_vram or 0)
-                said.append(("vram_low", f"Job {job.id} asks for {format_size(req.vram)} of GPU memory, and job {top.id} "
-                             f"({top.title or top.name}), a run of {name} in another folder "
-                             f"{format_duration(now - (top.ended or now))} ago, held {format_size(max(held))}: dibs plans "
-                             "it at that until it shows its own use."))  # fmt: skip
-            elif held and max(held) > req.vram:
-                # An ask past the largest GPU is named "all", as the stop messages name it (#401).
-                said.append(("vram_low", f"Job {job.id} asks for {format_size(req.vram)} of GPU memory, and the last "
-                             f"{len(held)} runs of {name} held up to {format_size(max(held))}: dibs plans it at that "
-                             f"until it shows its own use, and --vram {self._vram_text(suggest_size(max(held)))} would "
-                             "ask for it."))  # fmt: skip
+            # What dibs plans it at, from the runs it plans from: the command's own before the script's (#405).
+            if (planned := job.history_vram or 0) > req.vram:
+                plan_runs, match = self._earlier(job.cwd, job.argv, job.session, lambda j: j.peak_vram)
+                if match == "session":
+                    # The run it's planned from, named: it may be other code that shares the file's name, and asking
+                    # for more would only raise the plan further (#389).
+                    top = max(plan_runs, key=lambda r: r.peak_vram or 0)
+                    said.append(("vram_low", f"Job {job.id} asks for {format_size(req.vram)} of GPU memory, and job "
+                                 f"{top.id} ({top.title or top.name}), a run of {name} in another folder "
+                                 f"{format_duration(now - (top.ended or now))} ago, held {format_size(planned)}: dibs "
+                                 "plans it at that until it shows its own use."))  # fmt: skip
+                else:
+                    # An ask past the largest GPU is named "all", as the stop messages name it (#401).
+                    said.append(("vram_low", f"Job {job.id} asks for {format_size(req.vram)} of GPU memory, and the "
+                                 f"last {len(plan_runs)} runs of {name} held up to {format_size(planned)}: dibs plans it "
+                                 f"at that until it shows its own use, and --vram {self._vram_text(suggest_size(planned))} "
+                                 "would ask for it."))  # fmt: skip
         done = [r for r in runs if r.state == State.DONE and r.started is not None and r.ended is not None]
         if len(done) >= ADVISE_RUNS:
             took = [r.ended - r.started - (r.asleep or 0.0) for r in done[:ADVISE_RUNS]]
