@@ -13,12 +13,13 @@ from dibs.model import Job, Request, State
 from dibs.units import GiB, MiB
 
 
-def _runs(d, tmp_path, script, n, *, request=None, ran=480.0, state=State.DONE, start=1_000_000.0, **fields):
-    """n finished runs of `script` here, newest last."""
+def _runs(d, tmp_path, script, n, *, request=None, ran=480.0, state=State.DONE, start=1_000_000.0, args=None, **fields):
+    """n finished runs of `script` here, newest last: each with its own argument, or all with `args`."""
     req = {"cpus": 1, "mem": 5 * GiB, "gpus": 0, "vram": 0, "time": 600.0, **(request or {})}
     for i in range(n):
         t = start + i * 1000
-        d.store.add_job(Job(id=0, name="run", argv=[PY, str(script), str(i)], cwd=str(tmp_path), env={},
+        argv = [PY, str(script), *(args if args is not None else [str(i)])]
+        d.store.add_job(Job(id=0, name="run", argv=argv, cwd=str(tmp_path), env={},
                             request=Request(**req), session="s1", session_label="w·s1", submitted=t, tag=t + 600,
                             state=state, output="/dev/null", started=t, ended=t + ran, exit_code=0, **fields))  # fmt: skip
 
@@ -212,6 +213,35 @@ def test_advice_to_ask_for_more_gpu_memory_names_no_more_than_the_gpu_has(make_d
     (told,) = _advice(d)
     assert told == (f"Job {new} asks for 4.5G of GPU memory, and the last 6 runs of train.py held up to 7.3G: dibs "
                     "plans it at that until it shows its own use, and --vram all would ask for it.")  # fmt: skip
+    run_until(d, lambda: finished(d, new))
+
+
+def test_no_advice_says_dibs_plans_a_job_at_its_scripts_other_runs_peak(make_daemon, tmp_path):
+    # #405: a job asking for 4.5G was told the last 6 runs of its script "held up to 7.3G: dibs plans it at that", but
+    # dibs planned it at 4.5G: its own command's runs had held 0.34G. The 7.3G came from runs with other arguments.
+    d = make_daemon()
+    script = _script(tmp_path)
+    _runs(d, tmp_path, script, 6, request={"gpus": 1, "vram": 8 * GiB}, peak_vram=int(7.3 * GiB))
+    _runs(d, tmp_path, script, 2, args=["small"], request={"gpus": 1, "vram": int(4.5 * GiB)},
+          peak_vram=int(0.34 * GiB), start=1_100_000.0)  # fmt: skip
+    new = submit(d, tmp_path, [PY, str(script), "small"], vram=int(4.5 * GiB), session="s1")
+    assert job(d, new).history_vram == int(0.34 * GiB)  # what dibs plans it from: under its ask
+    assert [m for m in _advice(d) if "GPU memory" in m] == []
+    run_until(d, lambda: finished(d, new))
+
+
+def test_advice_to_ask_for_more_gpu_memory_cites_the_runs_dibs_plans_from(make_daemon, tmp_path):
+    # #405: when the command's own runs held more than it asks, the advice cites those, not the script's others.
+    d = make_daemon()
+    script = _script(tmp_path)
+    _runs(d, tmp_path, script, 6, request={"gpus": 1, "vram": 8 * GiB}, peak_vram=int(7.3 * GiB))
+    _runs(d, tmp_path, script, 2, args=["mid"], request={"gpus": 1, "vram": 7 * GiB}, peak_vram=6 * GiB,
+          start=1_100_000.0)  # fmt: skip
+    new = submit(d, tmp_path, [PY, str(script), "mid"], vram=int(4.5 * GiB), session="s1")
+    assert [m for m in _advice(d) if "GPU memory" in m] == [
+        f"Job {new} asks for 4.5G of GPU memory, and the last 2 runs of train.py held up to 6G: dibs plans it at that "
+        "until it shows its own use, and --vram 7G would ask for it."
+    ]
     run_until(d, lambda: finished(d, new))
 
 
