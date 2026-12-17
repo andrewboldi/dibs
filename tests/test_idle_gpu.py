@@ -16,11 +16,12 @@ def _holding(tmp_path):
     return go, [PY, "-c", f"import os, time\nwhile not os.path.exists({str(go)!r}): time.sleep(0.02)"]
 
 
-def _idle_holder(make_daemon, tmp_path, held=int(6.3 * GiB), util=0.0):
-    """A job holding `held` of the 8G GPU, at `util` percent, and another session's job waiting for GPU memory."""
+def _idle_holder(make_daemon, tmp_path, held=int(6.3 * GiB), util=0.0, slept=(0.0,)):
+    """A job holding `held` of the 8G GPU, at `util` percent, and another session's job waiting for GPU memory;
+    `slept` holds the seconds the machine has slept, for a test to add to."""
     now = [1_000_000.0]
     backend = FakeBackend()
-    d = make_daemon(backend=backend, clock=lambda: now[0], slept=lambda: 0.0)
+    d = make_daemon(backend=backend, clock=lambda: now[0], slept=lambda: slept[0])
     go, holding = _holding(tmp_path)
     holder = submit(d, tmp_path, holding, vram=7 * GiB, session="s1")
     run_until(d, lambda: job(d, holder).shim_pid)
@@ -60,6 +61,32 @@ def test_a_job_holding_an_idle_gpus_memory_is_caught_after_ten_minutes_and_its_s
     d._watch_gpus(now[0])
     assert _idle_notices(d, "s1", now[0]) == []  # at most once an hour
     assert _idle_notices(d, "s2", now[0]) == []  # only the job's own session
+    _end(d, go, holder, waiting)
+
+
+def test_time_the_machine_slept_isnt_idle_time(make_daemon, tmp_path):
+    # #402: a job held 1.7G with the GPU idle from about 21:45, and the machine slept from 23:33 to 08:32. A second
+    # after the wake its session was told the job "has held 1.7G of GPU memory with the GPU idle for 10h31m", and the
+    # queue showed "GPU idle 10h33m": about 9 hours of that was sleep.
+    from dibs.render import _when_cell
+
+    slept = [0.0]
+    d, now, go, holder, waiting = _idle_holder(make_daemon, tmp_path, slept=slept)
+    d._watch_gpus(now[0])  # idle from here
+    now[0] += 15 * 60
+    d._watch_gpus(now[0])
+    (told,) = _idle_notices(d, "s1", now[0])
+    assert "with the GPU idle for 15m," in told["message"]
+    now[0] += 9 * 3600  # the machine sleeps 9 hours
+    slept[0] += 9 * 3600
+    d._watch_gpus(now[0])  # the first look after the wake
+    (told,) = _idle_notices(d, "s1", now[0])  # told again: an hour has passed on the clock since the first notice
+    assert "with the GPU idle for 15m," in told["message"]
+    assert "GPU idle 15m, holding 6.3G" in _when_cell(d.show(holder)["job"], now[0])
+    now[0] += 5 * 60
+    d.backend.util = {0: 100.0}  # it computes again
+    d._watch_gpus(now[0])
+    assert job(d, holder).gpu_idle == 20 * 60  # 15 minutes before the sleep and 5 after, not the 9 hours between
     _end(d, go, holder, waiting)
 
 
