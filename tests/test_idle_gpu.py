@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 
 import pytest
 from conftest import FakeBackend, run_until
@@ -105,11 +106,18 @@ def test_a_busy_gpu_or_a_small_hold_isnt_an_idle_hold(make_daemon, tmp_path, hel
     _end(d, go, holder, waiting)
 
 
-@pytest.mark.parametrize("held, holds", [(358 * MiB, "358M of it"), (0, "none of it")])  # a CUDA context; nothing
-def test_a_job_whose_ask_keeps_others_off_an_idle_gpu_is_an_idle_hold(make_daemon, tmp_path, held, holds):
+@pytest.mark.parametrize("proc_util", [None, {}])  # nvidia-smi; NVML, which gives each process's use
+@pytest.mark.parametrize("held, holds, shown", [
+    (358 * MiB, "358M of it", "GPU idle 10m, holding 358M"),  # a CUDA context
+    (0, "none of it", "GPU idle 10m"),  # nothing on the GPU
+])  # fmt: skip
+def test_a_job_whose_ask_keeps_others_off_an_idle_gpu_is_an_idle_hold(make_daemon, tmp_path, held, holds, shown, proc_util):
     # #412: a job asked for 4.5G of the 8G card and held 358M, with the GPU idle for 3h20m. The planner set its ask
     # aside the whole time, and dibs never marked its GPU idle: it looked only at what the job's processes held.
+    from dibs.render import _when_cell, render_show
+
     d, now, go, holder, waiting = _idle_holder(make_daemon, tmp_path, held=held, ask=int(4.5 * GiB))
+    d.backend.proc_util = proc_util
     d._watch_gpus(now[0])  # idle from here
     now[0] += 10 * 60 + 1
     d._watch_gpus(now[0])
@@ -118,6 +126,8 @@ def test_a_job_whose_ask_keeps_others_off_an_idle_gpu_is_an_idle_hold(make_daemo
         f"Job {holder} has 4.5G of GPU memory set aside and holds {holds}, with the GPU idle for 10m, while 1 job "
         "waits for GPU memory. dibs keeps what a job asked for set aside until it ends."
     )
+    assert _when_cell(d.show(holder)["job"], now[0]).endswith(f"; {shown}")
+    assert re.search(rf"\b{re.escape(shown.replace(', holding ', ' ('))}(\)|,|$)", render_show(d.show(holder)["job"], now[0]), re.M)
     _end(d, go, holder, waiting)
 
 
@@ -311,6 +321,18 @@ def test_a_job_with_no_process_on_the_gpu_isnt_told_its_gpu_work_was_lost_at_a_s
     # GPU work to lose.
     d, now, go, backend, holder = _sleeper(make_daemon, tmp_path, util_before=100.0, held=0)
     backend.util = {0: 0.0}
+    for _ in range(5):
+        d._watch_gpus(now[0])
+        now[0] += 30
+    assert _idle_notices(d, "s1", now[0]) == []
+    _end(d, go, holder)
+
+
+def test_a_job_whose_processes_left_the_gpu_at_a_suspend_isnt_told_its_gpu_work_was_lost(make_daemon, tmp_path):
+    # #412: it computed before the sleep and holds nothing on the GPU after the wake. The notice is for work that
+    # spins on held GPU memory; a job that ended its GPU work holds none.
+    d, now, go, backend, holder = _sleeper(make_daemon, tmp_path, util_before=100.0)
+    backend.procs, backend.util = [], {0: 0.0}
     for _ in range(5):
         d._watch_gpus(now[0])
         now[0] += 30

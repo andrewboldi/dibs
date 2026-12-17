@@ -198,8 +198,9 @@ def _when_cell(job: dict, now: float) -> str:
             cell = f"over estimate by {format_duration(job['over_estimate'])}"
         else:
             cell = f"ends {when(job['expected_end'], now)}"
-        if idle := _idle_now(job, now):  # #180
-            cell += f"; GPU idle {format_duration(idle)}, holding {format_size(job.get('gpu_idle_held') or 0)}"
+        if idle := _idle_now(job, now):  # #180; one whose ask keeps others off the GPU may hold none (#412)
+            held = job.get("gpu_idle_held")
+            cell += f"; GPU idle {format_duration(idle)}" + (f", holding {format_size(held)}" if held else "")
         return cell
     if state == "queued":
         if job.get("held"):  # #342
@@ -389,7 +390,8 @@ def render_show(job: dict, now: float) -> str:
     if cpu:
         peaks.append(cpu)
     if idle := _idle_total(job, now):  # #180
-        peaks.append(f"GPU idle {format_duration(idle)} ({format_size(job.get('gpu_idle_held') or 0)})")
+        held = job.get("gpu_idle_held")
+        peaks.append(f"GPU idle {format_duration(idle)}" + (f" ({format_size(held)})" if held else ""))  # #412
     if peaks:
         rows.append(("peak", ", ".join(peaks)))
     if job.get("snapshot_kept"):  # #172

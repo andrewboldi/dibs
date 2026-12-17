@@ -2622,7 +2622,7 @@ class Daemon:
         at the last look before the machine slept and not since, has held its memory with the GPU idle from
         the first look after the wake for WAKE_LOST_AFTER, and its session hasn't been told since the wake.
         On this machine GPU work running at a suspend doesn't come back: the driver's save of GPU memory fails."""
-        if self._woke is None or job.gpu_idle_since is None:
+        if self._woke is None or job.gpu_idle_since is None or not job.gpu_idle_held:  # none held: no work spins (#412)
             return False
         before, after = self._woke
         return (before <= self._gpu_busy_at.get(job.id, -math.inf) < after and job.gpu_idle_since >= after
