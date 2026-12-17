@@ -25,6 +25,16 @@ def _never_the_real_runtime_folder(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(paths, "SYSTEM_RUNTIME_ROOT", tmp_path_factory.getbasetemp() / "no-run-user")
 
 
+@pytest.fixture(autouse=True)
+def _signal_handlers_put_back():
+    """cli.main() sets SIGPIPE to its default, and SIGTERM and SIGHUP to raise. A test that ran it in-process left them
+    so for the rest of the run, and a later write to a hook that had already exited killed pytest (#408)."""
+    before = {sig: signal.getsignal(sig) for sig in (signal.SIGPIPE, signal.SIGTERM, signal.SIGHUP)}
+    yield
+    for sig, handler in before.items():
+        signal.signal(sig, handler)
+
+
 class FakeBackend:
     """GPUs and GPU processes that tests control."""
 
