@@ -202,6 +202,19 @@ def test_gpu_memory_below_what_the_scripts_runs_held_is_told(make_daemon, tmp_pa
     run_until(d, lambda: finished(d, new))
 
 
+def test_advice_to_ask_for_more_gpu_memory_names_no_more_than_the_gpu_has(make_daemon, tmp_path):
+    # #401: a job asking for 4.5G of an 8G GPU, whose script's runs held up to 7.3G, was told "--vram 9G would ask
+    # for it", an ask dibs refuses at submit. The stop messages say "all" for an ask that reaches the GPU's size.
+    d = make_daemon()
+    script = _script(tmp_path)
+    _runs(d, tmp_path, script, 6, request={"gpus": 1, "vram": 8 * GiB}, peak_vram=int(7.3 * GiB))
+    new = submit(d, tmp_path, [PY, str(script), "9"], vram=int(4.5 * GiB), session="s1")
+    (told,) = _advice(d)
+    assert told == (f"Job {new} asks for 4.5G of GPU memory, and the last 6 runs of train.py held up to 7.3G: dibs "
+                    "plans it at that until it shows its own use, and --vram all would ask for it.")  # fmt: skip
+    run_until(d, lambda: finished(d, new))
+
+
 def test_gpu_advice_from_a_run_in_another_folder_names_it_and_suggests_no_larger_ask(make_daemon, tmp_path):
     # #389: a job asking for 3G was planned at 7.2G from the session's run, 27 hours before in another folder, of
     # another script with the same file name, and told that --vram 8G "would ask for it". It peaked at 2.6G.
