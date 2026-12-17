@@ -205,6 +205,13 @@ def _shows_ram(job: Job) -> bool:
     return job.state == State.DONE or ran >= SHOWS_RAM_AFTER or killed
 
 
+def _elsewhere(ids: Sequence[int]) -> str:
+    """For advice that quotes a session's runs in its other folders (#229): where they ran and which jobs
+    they were, so the agent can tell whether they ran the same code (#389)."""
+    listed = f"s {', '.join(map(str, ids[:-1]))} and {ids[-1]}" if len(ids) > 1 else f" {ids[0]}"
+    return f" in this session's other folders (job{listed})"
+
+
 def _holding(job: Job, mem: int | None = None, vram: int | None = None, igpu: bool = False) -> Request:
     """A running job's request as the planner should count it: VRAM it borrowed counts as held (#88),
     and so does `vram`, what its command's earlier runs held, while it's young (#183); its RAM counts
@@ -1139,14 +1146,17 @@ class Daemon:
         """When the job's last ADVISE_RUNS or more runs say its RAM request could be a quarter smaller or more:
         {"runs", "peak", "suggest"}, where suggest is their peak plus a quarter (#212). Only runs that show
         what the command needs count (#280)."""
-        runs, _ = self._earlier(job.cwd, job.argv, job.session, _shows_ram)
+        runs, match = self._earlier(job.cwd, job.argv, job.session, _shows_ram)
         if len(runs) < ADVISE_RUNS:
             return None
         peak = max(j.peak_mem for j in runs)
         suggest = suggest_mem(peak)
         if suggest > job.request.mem * 0.75:
             return None
-        return {"runs": len(runs), "peak": peak, "suggest": suggest}
+        sizing = {"runs": len(runs), "peak": peak, "suggest": suggest}
+        if match == "session":  # runs in the session's other folders: its advice says which (#389)
+            sizing["elsewhere"] = [j.id for j in runs]
+        return sizing
 
     def _earlier(self, cwd: str, argv: list[str], session: str, keep, limit: int = 6) -> tuple[list[Job], str]:
         """Earlier runs to size a job from, newest first, and what they match: runs of the same command
@@ -1895,6 +1905,7 @@ class Daemon:
         if script and not (by_command or by_script):  # a fresh copy of the code: the session's other folders (#229)
             by_session = self.store.earlier_runs_in_session(job.session, script_name(job.argv), now - SESSION_RUNS_AGE, limit=6)
         runs, req, said = by_script or by_command or by_session, job.request, []
+        elsewhere = bool(by_session)  # its advice says where they ran and which jobs they were (#389)
         last = (by_command or by_script)[:1]
         if last and last[0].state == State.FAILED and (last[0].reason or "").startswith("killed: went over its"):
             limit = max(last[0].request.mem, last[0].ram_limit or 0, last[0].hard_limit or 0)
@@ -1906,22 +1917,33 @@ class Daemon:
                              + f". dibs submit --replace {job.id} with more RAM fixes it before it runs."))  # fmt: skip
         sizing = view.get("sizing")
         if "RAM" in (view.get("lacks") or []) and sizing:  # the rule on submit's first line (#212)
+            of = name + (_elsewhere(sizing["elsewhere"]) if sizing.get("elsewhere") else "")
             said.append(("ram_high", f"Job {job.id} waits for {format_size(req.mem)} of RAM; the last {sizing['runs']} runs of "
-                         f"{name} peaked at {format_size(sizing['peak'])} at most: --mem {format_size(sizing['suggest'])} "
+                         f"{of} peaked at {format_size(sizing['peak'])} at most: --mem {format_size(sizing['suggest'])} "
                          f"would do (dibs submit --replace {job.id})."))  # fmt: skip
         if req.gpus:
-            vram = [r.peak_vram for r in runs if r.peak_vram is not None and r.request.gpus]
+            used = [r for r in runs if r.peak_vram is not None and r.request.gpus]
+            vram = [r.peak_vram for r in used]
+            of = name + (_elsewhere([r.id for r in used]) if elsewhere else "")
             if len(vram) >= ADVISE_RUNS and max(vram) < req.vram / 4:
                 if not max(vram):
-                    said.append(("vram_high", f"The last {len(vram)} runs of {name} used no GPU memory, and job {job.id} "
+                    said.append(("vram_high", f"The last {len(vram)} runs of {of} used no GPU memory, and job {job.id} "
                                  f"asks for {format_size(req.vram)}: leave --vram out, so the GPU's memory stays free "
                                  "for jobs that use it."))  # fmt: skip
                 else:
-                    said.append(("vram_high", f"The last {len(vram)} runs of {name} held at most {format_size(max(vram))} "
+                    said.append(("vram_high", f"The last {len(vram)} runs of {of} held at most {format_size(max(vram))} "
                                  f"of GPU memory, and job {job.id} asks for {format_size(req.vram)}: --vram "
                                  f"{format_size(suggest_size(max(vram)))} would do."))  # fmt: skip
             held = [v for v in vram if v]
-            if held and max(held) > req.vram:
+            if held and max(held) > req.vram and elsewhere:
+                # The run it's planned from, named: it may be other code that shares the file's name, and asking for
+                # more would only raise the plan further (#389).
+                top = max((r for r in used if r.peak_vram), key=lambda r: r.peak_vram or 0)
+                said.append(("vram_low", f"Job {job.id} asks for {format_size(req.vram)} of GPU memory, and job {top.id} "
+                             f"({top.title or top.name}), a run of {name} in another folder "
+                             f"{format_duration(now - (top.ended or now))} ago, held {format_size(max(held))}: dibs plans "
+                             "it at that until it shows its own use."))  # fmt: skip
+            elif held and max(held) > req.vram:
                 said.append(("vram_low", f"Job {job.id} asks for {format_size(req.vram)} of GPU memory, and the last "
                              f"{len(held)} runs of {name} held up to {format_size(max(held))}: dibs plans it at that "
                              f"until it shows its own use, and --vram {format_size(suggest_size(max(held)))} would ask "
@@ -1934,11 +1956,12 @@ class Daemon:
             estimates = sorted({r.request.time for r in done[:ADVISE_RUNS]})
             est = format_duration(estimates[0]) + (f"-{format_duration(estimates[-1])}" if len(estimates) > 1 else "")
             times = ", ".join(format_duration(t) for t in took)
+            of = name + (_elsewhere([r.id for r in done[:ADVISE_RUNS]]) if elsewhere else "")
             if median < 0.25:
-                said.append(("estimate", f"The last {len(took)} runs of {name} took {times}, against {est} estimates: "
+                said.append(("estimate", f"The last {len(took)} runs of {of} took {times}, against {est} estimates: "
                              "a closer --time gets its jobs started sooner."))  # fmt: skip
             elif median > 2:
-                said.append(("estimate", f"The last {len(took)} runs of {name} took {times}, over twice their {est} "
+                said.append(("estimate", f"The last {len(took)} runs of {of} took {times}, over twice their {est} "
                              "estimates: a longer --time keeps predictions right."))  # fmt: skip
         for kind, message in said:
             key = f"advised:{job.session}:{kind}:{script or ' '.join(job.argv)}"
