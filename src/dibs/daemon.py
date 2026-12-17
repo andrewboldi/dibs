@@ -1924,8 +1924,8 @@ class Daemon:
         if req.gpus:
             used = [r for r in runs if r.peak_vram is not None and r.request.gpus]
             vram = [r.peak_vram for r in used]
-            of = name + (_elsewhere([r.id for r in used]) if elsewhere else "")
             if len(vram) >= ADVISE_RUNS and max(vram) < req.vram / 4:
+                of = name + (_elsewhere([r.id for r in used]) if elsewhere else "")  # runs to name: here only (#396)
                 if not max(vram):
                     said.append(("vram_high", f"The last {len(vram)} runs of {of} used no GPU memory, and job {job.id} "
                                  f"asks for {format_size(req.vram)}: leave --vram out, so the GPU's memory stays free "
