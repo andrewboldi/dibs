@@ -1931,9 +1931,22 @@ class Daemon:
                                  f"asks for {format_size(req.vram)}: leave --vram out, so the GPU's memory stays free "
                                  "for jobs that use it."))  # fmt: skip
                 else:
-                    said.append(("vram_high", f"The last {len(vram)} runs of {of} held at most {format_size(max(vram))} "
-                                 f"of GPU memory, and job {job.id} asks for {format_size(req.vram)}: --vram "
-                                 f"{format_size(suggest_size(max(vram)))} would do."))  # fmt: skip
+                    # Never an ask below the smallest one a run finished with: a job that sizes its work from DIBS_VRAM
+                    # plans for less when given less, and fails short of it. None finished: no ask shown to work (#398).
+                    least = min((r.request.vram for r in runs if r.state == State.DONE and r.request.gpus), default=None)
+                    ask = max(suggest_size(max(vram)), least or 0)
+                    if least is not None and ask < req.vram:
+                        line = (f"The last {len(vram)} runs of {of} held at most {format_size(max(vram))} of GPU memory, "
+                                f"and job {job.id} asks for {format_size(req.vram)}: --vram {format_size(ask)}"
+                                + (", the smallest ask they finished with," if ask > suggest_size(max(vram)) else "")
+                                + " would do.")  # fmt: skip
+                        failed = [r for r in runs if r.state == State.FAILED and r.request.gpus and r.request.vram < least
+                                  and r.started is not None and r.ended is not None]  # fmt: skip
+                        if failed:  # the newest of the runs at a smaller ask, which failed
+                            f = failed[0]
+                            line += (f" Job {f.id}, at {format_size(f.request.vram)}, failed after "
+                                     f"{format_duration(f.ended - f.started - (f.asleep or 0.0))}.")  # fmt: skip
+                        said.append(("vram_high", line))
             held = [v for v in vram if v]
             if held and max(held) > req.vram and elsewhere:
                 # The run it's planned from, named: it may be other code that shares the file's name, and asking for
