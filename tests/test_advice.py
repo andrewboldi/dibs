@@ -133,7 +133,7 @@ def test_runs_of_the_same_script_in_the_sessions_other_folders_count(make_daemon
 def test_gpu_memory_far_above_what_the_scripts_runs_held_is_told(make_daemon, tmp_path):
     d = make_daemon()
     script = _script(tmp_path)
-    _runs(d, tmp_path, script, 5, request={"gpus": 1, "vram": 5 * GiB}, peak_vram=200 * MiB)
+    _runs(d, tmp_path, script, 5, request={"gpus": 1, "vram": 1 * GiB}, peak_vram=200 * MiB)  # they finished at 1G (#398)
     new = submit(d, tmp_path, [PY, str(script), "9"], vram=5 * GiB, session="s1")
     (told,) = _advice(d)
     assert "The last 5 runs of train.py held at most 200M of GPU memory" in told and "--vram 1G would do" in told
@@ -147,6 +147,46 @@ def test_gpu_memory_unused_by_the_scripts_runs_is_told_to_leave_out(make_daemon,
     new = submit(d, tmp_path, [PY, str(script), "9"], vram=5 * GiB, session="s1")
     (told,) = _advice(d)
     assert "used no GPU memory" in told and "leave --vram out" in told
+    run_until(d, lambda: finished(d, new))
+
+
+@pytest.mark.parametrize("state", [State.DONE, State.FAILED])
+def test_no_smaller_gpu_ask_is_suggested_than_a_run_finished_with(make_daemon, tmp_path, state):
+    # #398: "--vram 2G would do" went to a script whose runs had all asked for 6G and finished at a 1.5G peak. It
+    # sizes its work from DIBS_VRAM, and its next two runs, at 2G, failed. Runs that all failed show no ask that works.
+    d = make_daemon()
+    script = _script(tmp_path)
+    _runs(d, tmp_path, script, 5, request={"gpus": 1, "vram": 6 * GiB}, peak_vram=int(1.49 * GiB), state=state)
+    new = submit(d, tmp_path, [PY, str(script), "9"], vram=6 * GiB, session="s1")
+    assert [m for m in _advice(d) if "GPU memory" in m] == []
+    run_until(d, lambda: finished(d, new))
+
+
+def test_a_smaller_gpu_ask_is_suggested_down_to_the_smallest_a_run_finished_with(make_daemon, tmp_path):
+    # #398: a job asking for more than its runs finished with is told of a smaller ask, but not one below theirs.
+    d = make_daemon()
+    script = _script(tmp_path)
+    _runs(d, tmp_path, script, 5, request={"gpus": 1, "vram": 2 * GiB}, peak_vram=200 * MiB)
+    new = submit(d, tmp_path, [PY, str(script), "9"], vram=8 * GiB, session="s1")
+    (told,) = _advice(d)
+    assert told == (f"The last 5 runs of train.py held at most 200M of GPU memory, and job {new} asks for 8G: "
+                    "--vram 2G, the smallest ask they finished with, would do.")  # fmt: skip
+    run_until(d, lambda: finished(d, new))
+
+
+def test_gpu_advice_says_when_a_run_at_a_smaller_ask_failed(make_daemon, tmp_path):
+    # #398, from #391's runs: three at 6G finished at a 1.5G peak, then two at 2G failed after about a minute.
+    d = make_daemon()
+    script = _script(tmp_path)
+    start = time.time() - 86400
+    _runs(d, tmp_path, script, 3, request={"gpus": 1, "vram": 6 * GiB}, peak_vram=int(1.49 * GiB), start=start)
+    _runs(d, tmp_path, script, 2, request={"gpus": 1, "vram": 2 * GiB}, peak_vram=200 * MiB, state=State.FAILED,
+          ran=55.0, start=start + 5000)  # fmt: skip
+    last = max(j.id for j in d.store.jobs() if j.state == State.FAILED)
+    new = submit(d, tmp_path, [PY, str(script), "9"], vram=8 * GiB, session="s1")
+    (told,) = _advice(d)
+    assert told == (f"The last 5 runs of train.py held at most 1.5G of GPU memory, and job {new} asks for 8G: "
+                    f"--vram 6G, the smallest ask they finished with, would do. Job {last}, at 2G, failed after 55s.")  # fmt: skip
     run_until(d, lambda: finished(d, new))
 
 
@@ -225,8 +265,8 @@ def test_advice_to_ask_for_less_from_other_folders_says_where_its_runs_ran(make_
     d = make_daemon()
     for folder in ("old", "new"):
         (tmp_path / folder).mkdir()
-    _runs(d, tmp_path / "old", _script(tmp_path / "old"), 5, request={"gpus": 1, "vram": 5 * GiB}, peak_vram=200 * MiB,
-          ran=30.0, start=time.time() - 86400)  # fmt: skip
+    _runs(d, tmp_path / "old", _script(tmp_path / "old"), 5, request={"gpus": 1, "vram": 1 * GiB}, peak_vram=200 * MiB,
+          ran=30.0, start=time.time() - 86400)  # finished at 1G: the GPU advice can suggest that (#398)  # fmt: skip
     assert sorted(j.id for j in d.store.jobs()) == [1, 2, 3, 4, 5]
     new = submit(d, tmp_path / "new", [PY, str(_script(tmp_path / "new")), "9"], vram=5 * GiB, session="s1")
     told = " | ".join(_advice(d))
