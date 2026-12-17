@@ -1922,20 +1922,24 @@ class Daemon:
                          f"{of} peaked at {format_size(sizing['peak'])} at most: --mem {format_size(sizing['suggest'])} "
                          f"would do (dibs submit --replace {job.id})."))  # fmt: skip
         if req.gpus:
+            # What dibs plans it at, from the runs it plans from: the command's own before the script's (#405).
+            planned = job.history_vram or 0
             used = [r for r in runs if r.peak_vram is not None and r.request.gpus]
             vram = [r.peak_vram for r in used]
             if len(vram) >= ADVISE_RUNS and max(vram) < req.vram / 4:
                 of = name + (_elsewhere([r.id for r in used]) if elsewhere else "")  # runs to name: here only (#396)
-                if not max(vram):
+                # Never less than dibs plans it at: the command's own runs may have held more than the script's newest,
+                # with other arguments (#410).
+                if not max(vram) and not planned:
                     said.append(("vram_high", f"The last {len(vram)} runs of {of} used no GPU memory, and job {job.id} "
                                  f"asks for {format_size(req.vram)}: leave --vram out, so the GPU's memory stays free "
                                  "for jobs that use it."))  # fmt: skip
-                else:
+                elif max(vram):
                     # Never an ask below the smallest one a run finished with: a job that sizes its work from DIBS_VRAM
                     # plans for less when given less, and fails short of it. None finished: no ask shown to work (#398).
                     least = min((r.request.vram for r in runs if r.state == State.DONE and r.request.gpus), default=None)
                     ask = max(suggest_size(max(vram)), least or 0)
-                    if least is not None and ask < req.vram:
+                    if least is not None and planned <= ask < req.vram:
                         line = (f"The last {len(vram)} runs of {of} held at most {format_size(max(vram))} of GPU memory, "
                                 f"and job {job.id} asks for {format_size(req.vram)}: --vram {format_size(ask)}"
                                 + (", the smallest ask they finished with," if ask > suggest_size(max(vram)) else "")
@@ -1947,8 +1951,7 @@ class Daemon:
                             line += (f" Job {f.id}, at {format_size(f.request.vram)}, failed after "
                                      f"{format_duration(f.ended - f.started - (f.asleep or 0.0))}.")  # fmt: skip
                         said.append(("vram_high", line))
-            # What dibs plans it at, from the runs it plans from: the command's own before the script's (#405).
-            if (planned := job.history_vram or 0) > req.vram:
+            if planned > req.vram:
                 plan_runs, match = self._earlier(job.cwd, job.argv, job.session, lambda j: j.peak_vram)
                 if match == "session":
                     # The run it's planned from, named: it may be other code that shares the file's name, and asking
@@ -1959,11 +1962,13 @@ class Daemon:
                                  f"{format_duration(now - (top.ended or now))} ago, held {format_size(planned)}: dibs "
                                  "plans it at that until it shows its own use."))  # fmt: skip
                 else:
-                    # An ask past the largest GPU is named "all", as the stop messages name it (#401).
+                    # An ask past the largest GPU is named "all", as the stop messages name it (#401). Runs of this
+                    # command are told from the script's runs with other arguments, which other advice may cite (#410).
+                    runs_of = "this command" if match == "command" else name
                     said.append(("vram_low", f"Job {job.id} asks for {format_size(req.vram)} of GPU memory, and the "
-                                 f"last {len(plan_runs)} runs of {name} held up to {format_size(planned)}: dibs plans it "
-                                 f"at that until it shows its own use, and --vram {self._vram_text(suggest_size(planned))} "
-                                 "would ask for it."))  # fmt: skip
+                                 f"last {len(plan_runs)} runs of {runs_of} held up to {format_size(planned)}: dibs "
+                                 "plans it at that until it shows its own use, and --vram "
+                                 f"{self._vram_text(suggest_size(planned))} would ask for it."))  # fmt: skip
         done = [r for r in runs if r.state == State.DONE and r.started is not None and r.ended is not None]
         if len(done) >= ADVISE_RUNS:
             took = [r.ended - r.started - (r.asleep or 0.0) for r in done[:ADVISE_RUNS]]
