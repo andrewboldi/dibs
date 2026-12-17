@@ -239,8 +239,37 @@ def test_advice_to_ask_for_more_gpu_memory_cites_the_runs_dibs_plans_from(make_d
           start=1_100_000.0)  # fmt: skip
     new = submit(d, tmp_path, [PY, str(script), "mid"], vram=int(4.5 * GiB), session="s1")
     assert [m for m in _advice(d) if "GPU memory" in m] == [
-        f"Job {new} asks for 4.5G of GPU memory, and the last 2 runs of train.py held up to 6G: dibs plans it at that "
-        "until it shows its own use, and --vram 7G would ask for it."
+        f"Job {new} asks for 4.5G of GPU memory, and the last 2 runs of this command held up to 6G: dibs plans it at "
+        "that until it shows its own use, and --vram 7G would ask for it."
+    ]
+    run_until(d, lambda: finished(d, new))
+
+
+def test_no_advice_to_ask_for_less_gpu_memory_than_the_commands_own_runs_held(make_daemon, tmp_path):
+    # #410: after #407 the advice to ask for more came from the runs dibs plans from, the command's own, and the advice
+    # to ask for less still from the script's 6 newest, with other arguments: one job could be told both.
+    d = make_daemon()
+    script = _script(tmp_path)
+    _runs(d, tmp_path, script, 2, args=["big"], request={"gpus": 1, "vram": 7 * GiB}, peak_vram=6 * GiB)
+    _runs(d, tmp_path, script, 6, request={"gpus": 1, "vram": GiB}, peak_vram=GiB // 2, start=1_100_000.0)
+    new = submit(d, tmp_path, [PY, str(script), "big"], vram=int(4.5 * GiB), session="s1")
+    assert [m for m in _advice(d) if "GPU memory" in m] == [
+        f"Job {new} asks for 4.5G of GPU memory, and the last 2 runs of this command held up to 6G: dibs plans it at "
+        "that until it shows its own use, and --vram 7G would ask for it."
+    ]
+    run_until(d, lambda: finished(d, new))
+
+
+def test_no_advice_to_leave_gpu_memory_out_when_the_commands_own_runs_used_it(make_daemon, tmp_path):
+    # #410: the script's 6 newest runs, with other arguments, used no GPU memory, and this command's own runs held 6G.
+    d = make_daemon()
+    script = _script(tmp_path)
+    _runs(d, tmp_path, script, 2, args=["big"], request={"gpus": 1, "vram": 7 * GiB}, peak_vram=6 * GiB)
+    _runs(d, tmp_path, script, 6, request={"gpus": 1, "vram": GiB}, peak_vram=0, start=1_100_000.0)
+    new = submit(d, tmp_path, [PY, str(script), "big"], vram=int(4.5 * GiB), session="s1")
+    assert [m for m in _advice(d) if "GPU memory" in m] == [
+        f"Job {new} asks for 4.5G of GPU memory, and the last 2 runs of this command held up to 6G: dibs plans it at "
+        "that until it shows its own use, and --vram 7G would ask for it."
     ]
     run_until(d, lambda: finished(d, new))
 
