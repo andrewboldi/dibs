@@ -247,10 +247,17 @@ def _keeps_place(old: Job, session: str, argv: list[str], cwd: str, new: Request
     )  # fmt: skip
 
 
-def _idle_message(job: Job, now: float, waiting: int) -> str:
+def _idle_message(job: Job, now: float, waiting: int, by_ask: bool = False) -> str:
     """What a session is told of its job holding GPU memory with the GPU idle (#186): by number, as the
-    failure notice is (#176)."""
+    failure notice is (#176). `by_ask`: what it holds is too little to count, and its ask keeps the others out."""
     jobs = "1 job waits" if waiting == 1 else f"{waiting} jobs wait"
+    if by_ask:
+        # dibs sets a job's ask aside until it ends, whatever its processes hold (#412).
+        asked = format_size(job.request.vram * len(job.gpu_ids))
+        holds = f"{format_size(job.gpu_idle_held)} of it" if job.gpu_idle_held else "none of it"
+        return (f"Job {job.id} has {asked} of GPU memory set aside and holds {holds}, with the GPU idle for "
+                f"{format_duration(now - (job.gpu_idle_since or now))}, while {jobs} for GPU memory. dibs keeps what a "
+                "job asked for set aside until it ends.")  # fmt: skip
     return (f"Job {job.id} has held {format_size(job.gpu_idle_held or 0)} of GPU memory with the GPU idle for "
             f"{format_duration(now - (job.gpu_idle_since or now))}, while {jobs} for GPU memory. A job keeps its "
             "GPU memory until its processes free it or exit.")  # fmt: skip
@@ -2553,18 +2560,25 @@ class Daemon:
         self._idle_at, self._idle_slept = now, slept
         for gone in set(self._gpu_busy_at) - set(running):
             del self._gpu_busy_at[gone]
-        util = self.backend.utilization() if held else {}
-        per_process = self.backend.process_utilization() if held else None
+        asking = any(job.request.gpus and job.gpu_ids for job in running.values())
+        util = self.backend.utilization() if held or asking else {}
+        per_process = self.backend.process_utilization() if held or asking else None
         size = {g.index: g.vram for g in self.capacity.gpus}
         waiting: int | None = None  # jobs waiting for GPU memory, counted only when someone is to be told
         for job in running.values():
             holds = {g: sum(pids.values()) for g, pids in held.get(job.id, {}).items()}
-            big = {g: amount for g, amount in holds.items() if amount >= max(GiB, size.get(g, 0) * IDLE_SHARE)}
+            # What keeps other jobs off a GPU is the more of what the job's processes hold there and what it asked
+            # for, which the planner sets aside for it: a job holding little under a big ask kept it idle (#412).
+            kept = dict(holds)
+            for g in job.gpu_ids if job.request.gpus else ():
+                kept[g] = max(kept.get(g, 0), job.request.vram)
+            big = {g: amount for g, amount in kept.items() if amount >= max(GiB, size.get(g, 0) * IDLE_SHARE)}
+            by_ask = not any(holds.get(g, 0) >= max(GiB, size.get(g, 0) * IDLE_SHARE) for g in big)
             idle = bool(big) and util is not None and all(
                 self._gpu_idle(job.id, g, held, util, per_process) for g in big
             )
             if not idle:
-                if big and util is not None:
+                if util is not None and any(g in holds for g in big):  # its own processes there: work to lose (#412)
                     self._gpu_busy_at[job.id] = now
                 if job.gpu_idle_since is not None:
                     self._end_idle(job, now)
@@ -2572,7 +2586,7 @@ class Daemon:
                 continue
             if job.gpu_idle_since is None:
                 job.gpu_idle_since, job.gpu_idle_held = now, 0
-            job.gpu_idle_held = max(job.gpu_idle_held or 0, sum(big.values()))
+            job.gpu_idle_held = max(job.gpu_idle_held or 0, sum(holds.get(g, 0) for g in big))
             if self._lost_at_sleep(job, now):  # told at once, whether or not others wait (#292)
                 job.gpu_idle_told = now
                 self._event("idle_gpu", {"session": job.session, "job": job.id,
@@ -2584,8 +2598,8 @@ class Daemon:
                     waiting = sum(1 for p in current.predictions.values() if {"VRAM", "GPUs"} & set(p.lacks))
                 if waiting:
                     job.gpu_idle_told = now
-                    self._event("idle_gpu", {"session": job.session, "job": job.id,
-                                                      "message": _idle_message(job, now, waiting)}, now)  # fmt: skip
+                    message = _idle_message(job, now, waiting, by_ask)
+                    self._event("idle_gpu", {"session": job.session, "job": job.id, "message": message}, now)
                     log.info("told the session of job %d: it holds %s of GPU memory with the GPU idle", job.id,
                              format_size(job.gpu_idle_held))  # fmt: skip
             self.store.update_job(job)
@@ -2617,9 +2631,11 @@ class Daemon:
 
     def _gpu_idle(self, job_id: int, gpu: int, held: dict, util: dict[int, float], per_process: dict[int, float] | None) -> bool:
         """Whether a job's processes on a GPU are using it: by each process's use where the driver says,
-        else by the whole GPU's, when no other job holds memory there."""
-        if per_process is not None:
-            return all(per_process.get(pid, 0.0) < IDLE_UTIL for pid in held[job_id][gpu])
+        else by the whole GPU's, when no other job holds memory there. So is a job none of whose processes shows
+        there: they may be unseen (#412)."""
+        pids = held.get(job_id, {}).get(gpu)
+        if per_process is not None and pids:
+            return all(per_process.get(pid, 0.0) < IDLE_UTIL for pid in pids)
         alone = all(gpu not in gpus for other, gpus in held.items() if other != job_id)
         return alone and gpu in util and util[gpu] < IDLE_UTIL
 
