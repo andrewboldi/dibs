@@ -3,6 +3,8 @@ before (#169): told once, at most once an hour per script for each kind."""
 
 import time
 
+import pytest
+
 from conftest import capacity, run_until
 from test_daemon import PY, finished, job, submit
 from test_daemon import req as req_for
@@ -192,6 +194,28 @@ def test_gpu_advice_from_other_folders_names_the_run_that_held_the_most(make_dae
     (told,) = _advice(d)
     assert told == (f"Job {new} asks for 2G of GPU memory, and job {most} (run), a run of train.py in another "
                     "folder 1d18h ago, held 7.2G: dibs plans it at that until it shows its own use.")  # fmt: skip
+    run_until(d, lambda: finished(d, new))
+
+
+@pytest.mark.parametrize(
+    "runs_gpus, runs_peak, job_vram",
+    [
+        (0, None, 3 * GiB),  # a GPU job over runs that asked for no GPU
+        (0, 0, 3 * GiB),
+        (1, None, 3 * GiB),  # over GPU runs that never showed a peak, as one canceled in line
+        (1, 1 * GiB, None),  # a CPU job over GPU runs
+    ],
+)
+def test_a_job_over_other_folders_runs_that_show_no_gpu_peak_submits(make_daemon, tmp_path, runs_gpus, runs_peak, job_vram):
+    # #396: #395 built its note on runs in other folders from the runs with a GPU peak before checking there were
+    # any, and with none, a GPU job's submit failed after the job was queued.
+    d = make_daemon()
+    for folder in ("old", "new"):
+        (tmp_path / folder).mkdir()
+    _runs(d, tmp_path / "old", _script(tmp_path / "old"), 5, request={"gpus": runs_gpus, "vram": runs_gpus * 2 * GiB},
+          peak_vram=runs_peak, start=time.time() - 86400)  # fmt: skip
+    new = submit(d, tmp_path / "new", [PY, str(_script(tmp_path / "new")), "9"], vram=job_vram, session="s1")
+    assert [m for m in _advice(d) if "GPU memory" in m] == []
     run_until(d, lambda: finished(d, new))
 
 
