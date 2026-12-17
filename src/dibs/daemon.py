@@ -2330,7 +2330,7 @@ class Daemon:
         for job in jobs:
             if job.state == State.RUNNING and (wrote := self._job_written(job)) is not None:
                 self._writes.setdefault(job.id, deque()).append((now, wrote))
-        for job_id in list(self._writes):  # a job that ended lately still counts for what it wrote
+        for job_id in list(self._writes):  # a job that ended lately still counts for what it wrote, if kept (#367)
             samples = self._writes[job_id]
             while samples and samples[0][0] < now - DISK_WINDOW:
                 samples.popleft()
@@ -2420,7 +2420,9 @@ class Daemon:
 
     def _disk_report(self, jobs: list[Job]) -> tuple[str | None, tuple[str, str] | None]:
         """The line every command says while a disk is low, and (session, what it's told) when one
-        session's jobs used most of the drop: by writing, or by --snapshot copies taken lately."""
+        session's jobs used most of the drop: by writing, or by --snapshot copies taken lately. A job that
+        ended counts only while the disk hasn't got back what it wrote (#367): one that wrote scratch files
+        and deleted them isn't blamed for what a program outside dibs takes after it."""
         low = [(samples[-1][1], dev) for dev, samples in self._disk.items() if samples and samples[-1][1] < DISK_LOW]
         if not low:
             return None, None
@@ -2435,6 +2437,12 @@ class Daemon:
         copies = [(j, self._copy_size(j)) for j in jobs if j.snapshot and j.submitted >= t0]
         copied = sum(size for _, size in copies)
         wrote = {job_id: s[-1][1] - s[0][1] for job_id, s in self._writes.items() if len(s) >= 2}
+        running = {j.id for j in jobs if j.state == State.RUNNING}
+        for job_id in [i for i in wrote if i not in running]:
+            # Free space now still below where it was when its writes were first counted, by half of them.
+            before = self._free_at(dev, self._writes[job_id][0][0])
+            if before is None or before - free < wrote[job_id] / 2:
+                del wrote[job_id]
         top = max(wrote, key=wrote.__getitem__, default=None)
         if copies and copied >= drop / 2:
             by: dict[str, int] = {}
@@ -2452,8 +2460,17 @@ class Daemon:
             name = f"job {top} ({j.name})" if j else f"job {top}"
             told = (f"{name[0].upper()}{name[1:]} wrote {format_size(wrote[top])} in the last {minutes} minutes, "
                     f"and the disk has {format_size(free)} free.")  # fmt: skip
-            return f"{line}: {name} wrote {format_size(wrote[top])} of it.", (j.session, told) if j else None
+            share = "of it" if wrote[top] <= drop else "in that time, more than the disk lost"  # #367
+            return f"{line}: {name} wrote {format_size(wrote[top])} {share}.", (j.session, told) if j else None
         return f"{line}, mostly written outside dibs.", None
+
+    def _free_at(self, dev: int, t: float) -> int | None:
+        """A disk's free space at time `t`: its last sample then, else its first one after."""
+        samples = self._disk.get(dev) or ()
+        before = [free for when, free in samples if when <= t]
+        if before:
+            return before[-1]
+        return next((free for _, free in samples), None)
 
     def _copy_size(self, job: Job) -> int:
         """Bytes of a job's --snapshot copy, from the list of files it copied (#172)."""

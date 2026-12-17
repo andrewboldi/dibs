@@ -21,6 +21,14 @@ def _feed(d, samples):
         d._watch_disk(t)
 
 
+def _end(d, j):
+    """End a job with the disk watch paused, so that it looks only at the test's times, not the clock's."""
+    d._watch_disk = lambda now: None
+    d.cancel([j])
+    run_until(d, lambda: finished(d, j))
+    del d._watch_disk
+
+
 def _disk_lines(d, session, now):
     return [n["message"] for n in d.notices(session, now)["notices"] if n["kind"] == "disk"]
 
@@ -53,6 +61,50 @@ def test_a_drop_the_jobs_didnt_write_is_said_to_come_from_outside_dibs(make_daem
     j = submit(d, tmp_path, SLEEP, name="bench")
     _feed(d, [(1000.0, 9 * GiB, {j: 0}), (1600.0, 4 * GiB, {j: GiB})])
     assert _disk_lines(d, "s1", 1600.0) == ["the disk has 4G free, 5G less than 10 minutes ago, mostly written outside dibs."]
+    d.cancel([j])
+    run_until(d, lambda: finished(d, j))
+
+
+def test_a_job_that_ended_and_freed_what_it_wrote_isnt_named_or_told(make_daemon, tmp_path):
+    # #367: a job wrote 2.9G of scratch files in 3 minutes, deleting them as it went, and ended with the
+    # disk where it began. When a program outside dibs then took 1G, every command named the job ("wrote
+    # 2.9G of it") and its session was told, though none of the drop was its doing.
+    d = make_daemon()
+    j = submit(d, tmp_path, SLEEP, name="scratch")
+    _feed(d, [(1000.0, int(5.5 * GiB), {j: 0}), (1030.0, 5 * GiB, {j: GiB}), (1060.0, int(5.5 * GiB), {j: int(1.5 * GiB)}),
+              (1090.0, 5 * GiB, {j: int(2.5 * GiB)}), (1120.0, int(5.5 * GiB), {j: 3 * GiB})])  # fmt: skip
+    _end(d, j)
+    _feed(d, [(1150.0, int(5.5 * GiB), {}), (1600.0, 5 * GiB, {}), (1630.0, int(4.5 * GiB), {})])
+    notices = d.notices("s1", 1630.0)["notices"]  # one call: a call marks what it returns as told
+    assert [n["message"] for n in notices if n["kind"] == "disk"] == [
+        "the disk has 4.5G free, 1G less than 10 minutes ago, mostly written outside dibs."
+    ]
+    assert [n for n in notices if n["kind"] == "disk_writer"] == []
+
+
+def test_a_job_that_ended_and_left_what_it_wrote_is_still_named_and_told(make_daemon, tmp_path):
+    d = make_daemon()
+    j = submit(d, tmp_path, SLEEP, name="bench")
+    _feed(d, [(1000.0, 9 * GiB, {j: 0}), (1300.0, 6 * GiB, {j: 3 * GiB})])
+    _end(d, j)
+    _feed(d, [(1330.0, 6 * GiB, {}), (1600.0, 4 * GiB, {})])
+    notices = d.notices("s1", 1600.0)["notices"]
+    assert [n["message"] for n in notices if n["kind"] == "disk"] == [
+        f"the disk has 4G free, 5G less than 10 minutes ago: job {j} (bench) wrote 3G of it."
+    ]
+    assert [n["message"] for n in notices if n["kind"] == "disk_writer"] == [
+        f"Job {j} (bench) wrote 3G in the last 10 minutes, and the disk has 4G free."
+    ]
+
+
+def test_a_job_that_wrote_more_than_the_disk_lost_isnt_said_to_have_written_the_drop(make_daemon, tmp_path):
+    # #367: "wrote 2.9G of it" of a 964M drop. What it wrote beyond the drop, it deleted again.
+    d = make_daemon()
+    j = submit(d, tmp_path, SLEEP, name="churn")
+    _feed(d, [(1000.0, 9 * GiB, {j: 0}), (1600.0, 4 * GiB, {j: 8 * GiB})])
+    assert _disk_lines(d, "s1", 1600.0) == [
+        f"the disk has 4G free, 5G less than 10 minutes ago: job {j} (churn) wrote 8G in that time, more than the disk lost."
+    ]
     d.cancel([j])
     run_until(d, lambda: finished(d, j))
 
