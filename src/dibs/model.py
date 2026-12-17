@@ -101,7 +101,8 @@ class Job:
     owed_settled: bool = False  # whether the two were settled against its real wait, when it started
     history_mem: int | None = None  # the peak RAM of earlier runs of the same command, at submit (#86)
     # GPU memory held with the GPU idle (#180): stretches of GPU_IDLE_AFTER or more, in seconds; the one going
-    # on now, since when; the most it held then; and when its session was last told of it (#186).
+    # on now, since when, moved later by any time asleep since (#402); the most it held then; and when its
+    # session was last told of it (#186).
     gpu_idle: float = 0.0
     gpu_idle_since: float | None = None
     gpu_idle_held: int | None = None

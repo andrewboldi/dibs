@@ -2535,6 +2535,12 @@ class Daemon:
         if now - self._idle_at < IDLE_EVERY:
             return
         slept = self.slept()
+        if self._idle_slept is not None and slept > self._idle_slept:
+            # Time asleep isn't idle time: an open stretch starts that much later, for every reader (#402). One
+            # begun before the sleep still begins before the wake, as the after-sleep check needs (#292).
+            for job in running.values():
+                if job.gpu_idle_since is not None:
+                    job.gpu_idle_since += slept - self._idle_slept
         if self._idle_slept is not None and slept - self._idle_slept >= IDLE_EVERY:
             self._woke = (self._idle_at, now)  # the machine slept since the last look (#292)
         self._idle_at, self._idle_slept = now, slept
