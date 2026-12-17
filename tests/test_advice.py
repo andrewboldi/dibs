@@ -121,7 +121,9 @@ def test_runs_of_the_same_script_in_the_sessions_other_folders_count(make_daemon
                     mem=5 * GiB, session="s0")  # fmt: skip
     waiting = submit(d, tmp_path / "new", [PY, str(_script(tmp_path / "new")), "9"], mem=5 * GiB, session="s1")
     (told,) = _advice(d)
-    assert f"Job {waiting} waits for 5G of RAM" in told and "the last 5 runs of train.py peaked at 1G at most" in told
+    assert f"Job {waiting} waits for 5G of RAM" in told
+    # It says where they ran, and which jobs they were, so the agent can tell whether they ran the same code (#389).
+    assert "the last 5 runs of train.py in this session's other folders (jobs 5, 4, 3, 2 and 1) peaked at 1G at most" in told
     go.touch()
     run_until(d, lambda: finished(d, holder) and finished(d, waiting))
 
@@ -154,6 +156,59 @@ def test_gpu_memory_below_what_the_scripts_runs_held_is_told(make_daemon, tmp_pa
     new = submit(d, tmp_path, [PY, str(script), "9"], vram=256 * MiB, session="s1")
     (told,) = _advice(d)
     assert f"Job {new} asks for 256M of GPU memory" in told and "the last 2 runs of train.py held up to 759M" in told
+    assert "--vram 1G would ask for it" in told  # runs of its own script, here: asking for that is the fix
+    run_until(d, lambda: finished(d, new))
+
+
+def test_gpu_advice_from_a_run_in_another_folder_names_it_and_suggests_no_larger_ask(make_daemon, tmp_path):
+    # #389: a job asking for 3G was planned at 7.2G from the session's run, 27 hours before in another folder, of
+    # another script with the same file name, and told that --vram 8G "would ask for it". It peaked at 2.6G.
+    d = make_daemon()
+    for folder in ("old", "new"):
+        (tmp_path / folder).mkdir()
+    _runs(d, tmp_path / "old", _script(tmp_path / "old"), 1, request={"gpus": 1, "vram": 8 * GiB},
+          peak_vram=int(7.2 * GiB), title="unit tests", start=time.time() - 27.5 * 3600 - 480)  # fmt: skip
+    (old,) = [j.id for j in d.store.jobs()]
+    new = submit(d, tmp_path / "new", [PY, str(_script(tmp_path / "new")), "9"], vram=3 * GiB, session="s1")
+    (told,) = _advice(d)
+    assert told == (f"Job {new} asks for 3G of GPU memory, and job {old} (unit tests), a run of train.py in another "
+                    "folder 1d3h ago, held 7.2G: dibs plans it at that until it shows its own use.")  # fmt: skip
+    run_until(d, lambda: finished(d, new))
+
+
+def test_gpu_advice_from_other_folders_names_the_run_that_held_the_most(make_daemon, tmp_path):
+    # #389: of the two runs that matched, the newer held 2.6G; the job was planned at 7.2G from the older one. The
+    # jobs ran from one folder, with their scripts in folders below it.
+    d = make_daemon()
+    for folder in ("a", "b", "c"):
+        (tmp_path / folder).mkdir()
+    now = time.time()
+    _runs(d, tmp_path, _script(tmp_path / "a"), 1, request={"gpus": 1, "vram": 8 * GiB}, peak_vram=int(7.2 * GiB),
+          start=now - 42.5 * 3600 - 480)  # no title: it goes by its name  # fmt: skip
+    _runs(d, tmp_path, _script(tmp_path / "b"), 1, request={"gpus": 1, "vram": 6 * GiB}, peak_vram=int(2.6 * GiB),
+          title="diagnosis", start=now - 15.5 * 3600 - 480)  # fmt: skip
+    (most,) = [j.id for j in d.store.jobs() if j.peak_vram == int(7.2 * GiB)]
+    new = submit(d, tmp_path, [PY, str(_script(tmp_path / "c")), "9"], vram=2 * GiB, session="s1")
+    (told,) = _advice(d)
+    assert told == (f"Job {new} asks for 2G of GPU memory, and job {most} (run), a run of train.py in another "
+                    "folder 1d18h ago, held 7.2G: dibs plans it at that until it shows its own use.")  # fmt: skip
+    run_until(d, lambda: finished(d, new))
+
+
+def test_advice_to_ask_for_less_from_other_folders_says_where_its_runs_ran(make_daemon, tmp_path):
+    # #389: advice to ask for less came from five runs of three other scripts with the same file name, and one of
+    # the jobs told then used several times what it said would do.
+    d = make_daemon()
+    for folder in ("old", "new"):
+        (tmp_path / folder).mkdir()
+    _runs(d, tmp_path / "old", _script(tmp_path / "old"), 5, request={"gpus": 1, "vram": 5 * GiB}, peak_vram=200 * MiB,
+          ran=30.0, start=time.time() - 86400)  # fmt: skip
+    assert sorted(j.id for j in d.store.jobs()) == [1, 2, 3, 4, 5]
+    new = submit(d, tmp_path / "new", [PY, str(_script(tmp_path / "new")), "9"], vram=5 * GiB, session="s1")
+    told = " | ".join(_advice(d))
+    where = "in this session's other folders (jobs 5, 4, 3, 2 and 1)"
+    assert f"The last 5 runs of train.py {where} held at most 200M of GPU memory" in told
+    assert f"The last 5 runs of train.py {where} took 30s, 30s, 30s, 30s, 30s, against 10m estimates" in told
     run_until(d, lambda: finished(d, new))
 
 
