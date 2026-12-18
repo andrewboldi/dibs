@@ -8,7 +8,7 @@ from conftest import capacity, run_until
 from test_daemon import PY, finished, job, submit
 from test_notice_cost import _decoded
 
-from dibs.daemon import OVER_ASK_LOOK
+from dibs.daemon import OVER_ASK_LOOK, TRIED_LESS_AGE
 from dibs.model import State
 from dibs.units import GiB, MiB
 
@@ -107,6 +107,37 @@ def test_a_run_cancelled_within_a_minute_doesnt_hold_back_ram_advice(make_daemon
     d._advise_used(last, now[0])
     (told,) = _advice(d)
     assert told["message"].endswith("The last 3 runs of run.sh peaked at 400M at most: --mem 512M would do."), told
+
+
+def test_a_try_with_less_ram_that_failed_at_once_holds_back_ram_advice(make_daemon, tmp_path):
+    # #420: a script can refuse to start under some --mem, by a check of its own, and still peak far under it. A
+    # run that asked for less and failed within its first minute shows that asking for less may not work.
+    d, now = _blocked(make_daemon, tmp_path)
+    _ran(d, tmp_path, [_run(70 * MiB, ran=0.0, state=State.FAILED)], mem=GiB)
+    last = _ran(d, tmp_path, [_run(), _run(), _run()])
+    d._advise_used(last, now[0])
+    assert _advice(d) == []
+
+
+def test_a_failed_start_asking_as_much_as_the_job_doesnt_hold_back_ram_advice(make_daemon, tmp_path):
+    # It didn't fail for asking for less (#420).
+    d, now = _blocked(make_daemon, tmp_path)
+    last = _ran(d, tmp_path, [_run(70 * MiB, ran=0.0, state=State.FAILED), _run(), _run(), _run()])
+    d._advise_used(last, now[0])
+    (told,) = _advice(d)
+    assert told["message"].endswith("--mem 512M would do."), told
+
+
+def test_a_failed_start_over_a_week_ago_doesnt_hold_back_ram_advice(make_daemon, tmp_path):
+    # A try with less counts for TRIED_LESS_AGE (#420), not forever: the script may have changed since.
+    d, now = _blocked(make_daemon, tmp_path)
+    old = _ran(d, tmp_path, [_run(70 * MiB, ran=0.0, state=State.FAILED)], mem=GiB)
+    old.started = old.ended = now[0] - TRIED_LESS_AGE - 60
+    d.store.update_job(old)
+    last = _ran(d, tmp_path, [_run(), _run(), _run()])
+    d._advise_used(last, now[0])
+    (told,) = _advice(d)
+    assert told["message"].endswith("--mem 512M would do."), told
 
 
 def test_a_job_of_two_cpus_is_told_only_when_one_would_do(make_daemon, tmp_path):

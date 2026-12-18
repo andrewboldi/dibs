@@ -30,6 +30,15 @@ def _advice(d, now=None, **kw):
     return [n["message"] for n in d.notices("s1", now or time.time(), **kw)["notices"] if n["kind"] == "advice"]
 
 
+def _failed_start(d, folder, script, *, mem, session="s1"):
+    """A run of `script` in `folder` that asked for `mem` of RAM and failed on its own a minute ago, at once."""
+    t = time.time() - 60
+    d.store.add_job(Job(id=0, name="run", argv=[PY, str(script), "5"], cwd=str(folder), env={}, session=session,
+                        request=Request(cpus=1, mem=mem, gpus=0, vram=0, time=600.0), session_label=f"w·{session}",
+                        submitted=t, tag=t, state=State.FAILED, output="/dev/null", started=t, ended=t + 0.1,
+                        exit_code=4, peak_mem=60 * MiB))  # fmt: skip
+
+
 def _script(tmp_path):
     script = tmp_path / "train.py"
     script.write_text("pass\n")
@@ -89,6 +98,43 @@ def test_a_job_waiting_for_ram_far_above_what_its_scripts_runs_used_is_told(make
     assert "--mem 1G would do" in told  # the peak, with no margin (#212, #257)
     go.touch()
     run_until(d, lambda: finished(d, holder) and finished(d, waiting))
+
+
+def test_no_advice_to_ask_for_less_ram_after_a_try_with_less_failed_at_once(make_daemon, tmp_path):
+    # #420: a test sweep's script refuses to start under 6G, by a check of its own, though its runs peak under 2G.
+    # On 12-17 dibs told its session "--mem 2G would do" at submit. The session replaced the job with one asking
+    # for 2G, which failed at once, and dibs gave the same advice again 73 minutes later.
+    d = make_daemon(cap=capacity(mem=8 * GiB))
+    script = _script(tmp_path)
+    _runs(d, tmp_path, script, 5, peak_mem=1 * GiB)
+    _failed_start(d, tmp_path, script, mem=2 * GiB)
+    go = tmp_path / "go"
+    holder = submit(d, tmp_path, [PY, "-c", f"import os, time\nwhile not os.path.exists({str(go)!r}): time.sleep(0.02)"],
+                    mem=5 * GiB, session="s0")  # fmt: skip
+    resp = d.submit(req_for(tmp_path, [PY, str(script), "9"], mem=5 * GiB, session="s1"))
+    waiting = resp["job"]["id"]
+    assert job(d, waiting).state == State.QUEUED
+    assert resp["job"].get("sizing") is None  # not on submit's first line
+    assert _advice(d) == []  # nor at the session's next command
+    go.touch()
+    run_until(d, lambda: finished(d, holder) and finished(d, waiting))
+
+
+def test_a_try_with_less_in_the_sessions_other_folders_holds_back_the_sizing_fact(make_daemon, tmp_path):
+    # #420: on 12-17 the runs dibs sized the job from were in the session's other folders, and so was its try with
+    # less. Another session's try there says nothing about this session's copy of the code.
+    d = make_daemon()
+    for folder in ("old", "other", "new"):
+        (tmp_path / folder).mkdir()
+    _runs(d, tmp_path / "old", _script(tmp_path / "old"), 5, peak_mem=1 * GiB, start=time.time() - 86400)
+    new = [PY, str(_script(tmp_path / "new")), "9"]
+    _failed_start(d, tmp_path / "other", _script(tmp_path / "other"), mem=2 * GiB, session="s2")
+    told = d.submit(req_for(tmp_path / "new", new, mem=4 * GiB, session="s1"))
+    assert told["job"]["sizing"]["suggest"] == 1 * GiB
+    _failed_start(d, tmp_path / "other", _script(tmp_path / "other"), mem=2 * GiB)
+    held = d.submit(req_for(tmp_path / "new", new, mem=4 * GiB, session="s1"))
+    assert held["job"].get("sizing") is None
+    run_until(d, lambda: finished(d, told["job"]["id"]) and finished(d, held["job"]["id"]))
 
 
 def test_submit_carries_the_sizing_fact_when_earlier_runs_used_far_less(make_daemon, tmp_path):
