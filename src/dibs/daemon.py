@@ -1978,10 +1978,11 @@ class Daemon:
                     # An ask past the largest GPU is named "all", as the stop messages name it (#401). Runs of this
                     # command are told from the script's runs with other arguments, which other advice may cite (#410).
                     runs_of = "this command" if match == "command" else name
+                    held = (f"last {len(plan_runs)} runs of {runs_of} held up to" if len(plan_runs) > 1
+                            else f"last run of {runs_of} held")  # not "1 runs" (#418)
                     said.append(("vram_low", f"Job {job.id} asks for {format_size(req.vram)} of GPU memory, and the "
-                                 f"last {len(plan_runs)} runs of {runs_of} held up to {format_size(planned)}: dibs "
-                                 "plans it at that until it shows its own use, and --vram "
-                                 f"{self._vram_text(suggest_size(planned))} would ask for it."))  # fmt: skip
+                                 f"{held} {format_size(planned)}: dibs plans it at that until it shows its own use, "
+                                 f"and --vram {self._vram_text(suggest_size(planned))} would ask for it."))  # fmt: skip
         done = [r for r in runs if r.state == State.DONE and r.started is not None and r.ended is not None]
         if len(done) >= ADVISE_RUNS:
             took = [r.ended - r.started - (r.asleep or 0.0) for r in done[:ADVISE_RUNS]]
