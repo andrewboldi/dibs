@@ -247,6 +247,12 @@ def _keeps_place(old: Job, session: str, argv: list[str], cwd: str, new: Request
     )  # fmt: skip
 
 
+def _in_the_last(seconds: float) -> str:
+    """'in the last minute' or 'in the last N minutes', never '1 minutes' (#415)."""
+    minutes = max(1, round(seconds / 60))
+    return "in the last minute" if minutes == 1 else f"in the last {minutes} minutes"
+
+
 def _idle_message(job: Job, now: float, waiting: int, by_ask: bool = False) -> str:
     """What a session is told of its job holding GPU memory with the GPU idle (#186): by number, as the
     failure notice is (#176). `by_ask`: what it holds is too little to count, and its ask keeps the others out."""
@@ -2441,8 +2447,8 @@ class Daemon:
             if top is None or wrote[top] < (free0 - free) / 2:
                 continue
             job = next(j for j in jobs if j.id == top)
-            job.stop_reason = (f"stopped: it wrote {format_size(wrote[top])} in the last {max(1, round((t1 - t0) / 60))} "
-                               f"minutes, and the disk had {format_size(free)} free")  # fmt: skip
+            job.stop_reason = (f"stopped: it wrote {format_size(wrote[top])} {_in_the_last(t1 - t0)}, and the disk had "
+                               f"{format_size(free)} free")  # fmt: skip
             if free >= DISK_STOP_FREE:
                 job.stop_reason += f", falling {format_size(round(max(last, lately)))} a second"
             job.stop_requested = now
@@ -2484,7 +2490,7 @@ class Daemon:
         if drop < DISK_DROP or t1 - t0 < 60:
             return line + ".", None
         minutes = round((t1 - t0) / 60)
-        line += f", {format_size(drop)} less than {minutes} minutes ago"
+        line += f", {format_size(drop)} less than {'a minute' if minutes == 1 else f'{minutes} minutes'} ago"  # #415
         copies = [(j, self._copy_size(j)) for j in jobs if j.snapshot and j.submitted >= t0]
         copied = sum(size for _, size in copies)
         wrote = {job_id: s[-1][1] - s[0][1] for job_id, s in self._writes.items() if len(s) >= 2}
@@ -2509,7 +2515,7 @@ class Daemon:
         if top is not None and wrote[top] >= drop / 2:
             j = next((j for j in jobs if j.id == top), None) or self.store.get_job(top)
             name = f"job {top} ({j.name})" if j else f"job {top}"
-            told = (f"{name[0].upper()}{name[1:]} wrote {format_size(wrote[top])} in the last {minutes} minutes, "
+            told = (f"{name[0].upper()}{name[1:]} wrote {format_size(wrote[top])} {_in_the_last(t1 - t0)}, "
                     f"and the disk has {format_size(free)} free.")  # fmt: skip
             share = "of it" if wrote[top] <= drop else "in that time, more than the disk lost"  # #367
             return f"{line}: {name} wrote {format_size(wrote[top])} {share}.", (j.session, told) if j else None
