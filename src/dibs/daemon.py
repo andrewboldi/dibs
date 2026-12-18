@@ -136,6 +136,7 @@ OVER_ASK_CPU_RAN = 120.0  # seconds: a shorter run says little about how many CP
 OVER_ASK_LOOK = 15  # a script's newest runs the over-ask rule reads, so failed starts don't hide a run's RAM (#351)
 LONGEST_RUNS = 3  # earlier runs like a job it takes to expect an overrun as long as the longest (#227)
 SHOWS_RAM_AFTER = 60.0  # seconds: a run that failed or was cancelled sooner doesn't show what its command needs (#280)
+TRIED_LESS_AGE = 7 * 86400.0  # seconds: how long a try with less RAM that failed at start holds back advice to ask for less (#420)
 GROWN_TELL = 1.0  # a job holding more than this many times its RAM request has its session told (#251, #336)
 WAIT_RECHECK = 5.0  # a long-polling wait re-checks its jobs at least this often
 LOG_MAX = 5 * 1024 * 1024
@@ -1158,7 +1159,7 @@ class Daemon:
     def _sizing(self, job: Job) -> dict | None:
         """When the job's last ADVISE_RUNS or more runs say its RAM request could be a quarter smaller or more:
         {"runs", "peak", "suggest"}, where suggest is their peak plus a quarter (#212). Only runs that show
-        what the command needs count (#280)."""
+        what the command needs count (#280). None after a try with less failed at start (#420)."""
         runs, match = self._earlier(job.cwd, job.argv, job.session, _shows_ram)
         if len(runs) < ADVISE_RUNS:
             return None
@@ -1166,10 +1167,19 @@ class Daemon:
         suggest = suggest_mem(peak)
         if suggest > job.request.mem * 0.75:
             return None
+        if self._tried_less(job):
+            return None
         sizing = {"runs": len(runs), "peak": peak, "suggest": suggest}
         if match == "session":  # runs in the session's other folders: its advice says which (#389)
             sizing["elsewhere"] = [j.id for j in runs]
         return sizing
+
+    def _tried_less(self, job: Job) -> bool:
+        """Whether a run of the job's command or script that asked for less RAM failed on its own within
+        SHOWS_RAM_AFTER of starting, in the last TRIED_LESS_AGE (#420). A script may refuse to start under some
+        --mem, by a check of its own, whatever its runs peaked at: advice to ask for less would fail it too."""
+        return self.store.tried_less(job.cwd, job.argv, job.session, job.request.mem, self.clock() - TRIED_LESS_AGE,
+                                     SHOWS_RAM_AFTER)  # fmt: skip
 
     def _earlier(self, cwd: str, argv: list[str], session: str, keep, limit: int = 6) -> tuple[list[Job], str]:
         """Earlier runs to size a job from, newest first, and what they match: runs of the same command
@@ -2894,8 +2904,8 @@ class Daemon:
         RAM: each run peaked under half the request, and 1G or more under it. CPUs: of 2 or more asked for,
         each run of 2 minutes or more kept under half of them busy. It takes OVER_ASK_RUNS runs that finished
         well, this one too. For RAM, the script's runs that ended otherwise count too when they show what it
-        needs (#280), so a run cancelled after two minutes above half the request holds the advice back (#351).
-        Each kind at most once an hour per script."""
+        needs (#280), so a run cancelled after two minutes above half the request holds the advice back (#351), and
+        so does a try with less that failed at start (#420). Each kind at most once an hour per script."""
         script = script_of(job.argv)
         recent = (self.store.earlier_runs_of_script(job.cwd, script, limit=OVER_ASK_LOOK) if script
                   else self.store.earlier_runs(job.cwd, job.argv, limit=OVER_ASK_LOOK))  # fmt: skip
@@ -2910,7 +2920,7 @@ class Daemon:
         counted = {r.id for r in runs}
         shown = [job, *(r for r in recent if r.id != job.id and (r.id in counted or _shows_ram(r)))][:ADVISE_RUNS]
         peaks = [None if r.peak_mem is None else r.peak_mem + (r.peak_swap or 0) for r in shown]
-        if None not in peaks and max(peaks) < req.mem / 2 and req.mem - max(peaks) >= GiB:
+        if None not in peaks and max(peaks) < req.mem / 2 and req.mem - max(peaks) >= GiB and not self._tried_less(job):
             said.append(("ram_over", f"Job {job.id} ({job.title or job.name}) peaked at {format_size(peaks[0])} of the "
                          f"{format_size(req.mem)} RAM it asked for. The last {len(shown)} runs of {name} peaked at "
                          f"{format_size(max(peaks))} at most: --mem {format_size(suggest_mem(max(peaks)))} would do."))  # fmt: skip

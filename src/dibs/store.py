@@ -154,6 +154,19 @@ class Store:
         ).fetchall()
         return [job_from_dict(json.loads(r[0])) for r in rows]
 
+    def tried_less(self, cwd: str, argv: list[str], session: str, mem: int, since: float, within: float) -> bool:
+        """Whether a run of this command here, of its script here with any arguments, or of a script of the same
+        file name by this session in any folder, asked for less than `mem` of RAM and failed on its own (dibs
+        recorded no reason) within `within` seconds of starting, and ended at or after `since` (#420). One query,
+        whatever the number of runs (#351)."""
+        row = self._db.execute(
+            "SELECT 1 FROM jobs WHERE (command = ? OR script = ? OR (script_name = ? AND json_extract(data, '$.session') = ?)) "
+            "AND state = ? AND ended >= ? AND ended - json_extract(data, '$.started') < ? "
+            "AND json_extract(data, '$.request.mem') < ? AND coalesce(json_extract(data, '$.reason'), '') = '' LIMIT 1",
+            (_command(cwd, argv), _script(cwd, argv), script_name(argv), session, str(State.FAILED), since, within, mem),
+        ).fetchone()
+        return row is not None
+
     def get_job(self, job_id: int) -> Job | None:
         row = self._db.execute("SELECT data FROM jobs WHERE id = ?", (job_id,)).fetchone()
         return job_from_dict(json.loads(row[0])) if row else None
