@@ -147,6 +147,22 @@ def test_the_writers_session_is_told_once_an_hour(make_daemon, tmp_path):
     run_until(d, lambda: finished(d, j))
 
 
+def test_a_drop_over_about_a_minute_is_said_in_words_not_as_1_minutes(make_daemon, tmp_path):
+    # #415: a session was told "wrote 922M in the last 1 minutes": a span of 60-89 s rounds to 1.
+    d = make_daemon()
+    j = submit(d, tmp_path, SLEEP, name="bench")
+    _feed(d, [(1000.0, 9 * GiB, {j: 0}), (1070.0, 4 * GiB, {j: 3 * GiB})])
+    notices = d.notices("s1", 1070.0)["notices"]
+    assert [n["message"] for n in notices if n["kind"] == "disk"] == [
+        f"the disk has 4G free, 5G less than a minute ago: job {j} (bench) wrote 3G of it."
+    ]
+    assert [n["message"] for n in notices if n["kind"] == "disk_writer"] == [
+        f"Job {j} (bench) wrote 3G in the last minute, and the disk has 4G free."
+    ]
+    d.cancel([j])
+    run_until(d, lambda: finished(d, j))
+
+
 def test_dibs_top_shows_the_disk_line(make_daemon, tmp_path):
     d = make_daemon()
     j = submit(d, tmp_path, SLEEP, name="bench")
@@ -170,6 +186,14 @@ def test_the_job_writing_most_of_the_drop_is_stopped_when_the_disk_is_nearly_ful
     ended = job(d, j)
     assert ended.state == State.FAILED and ended.reason == ended.stop_reason
     assert ended.attempts == []  # --retry doesn't run it again: it would fill the disk again
+
+
+def test_a_stop_after_about_a_minute_of_writing_says_the_last_minute(make_daemon, tmp_path):
+    d = make_daemon()  # #415
+    j = submit(d, tmp_path, SLEEP, name="bench")
+    _feed(d, [(1000.0, 3 * GiB, {j: 0}), (1070.0, 800 * MiB, {j: int(2.2 * GiB)})])
+    assert job(d, j).stop_reason == "stopped: it wrote 2.2G in the last minute, and the disk had 800M free"
+    run_until(d, lambda: finished(d, j))
 
 
 def test_no_job_is_stopped_when_the_disk_fills_from_outside_dibs(make_daemon, tmp_path):
