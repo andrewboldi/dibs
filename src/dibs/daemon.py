@@ -2448,18 +2448,19 @@ class Daemon:
             soon = free < max(last * DISK_STOP_NEXT, lately * DISK_STOP_AHEAD)
             if (free >= DISK_STOP_FREE and not soon) or free0 <= free or t1 - t0 < 60:
                 continue
-            wrote = {}
+            wrote, since = {}, {}
             for job in jobs:
                 if job.state == State.RUNNING and job.stop_reason is None and self._on_disk(job, dev):
-                    counts = [w for t, w in self._writes.get(job.id, ()) if t >= now - DISK_STOP_WINDOW]
+                    counts = [(t, w) for t, w in self._writes.get(job.id, ()) if t >= now - DISK_STOP_WINDOW]
                     if len(counts) >= 2:
-                        wrote[job.id] = counts[-1] - counts[0]
+                        wrote[job.id], since[job.id] = counts[-1][1] - counts[0][1], counts[0][0]
             top = max(wrote, key=wrote.__getitem__, default=None)
             if top is None or wrote[top] < (free0 - free) / 2:
                 continue
             job = next(j for j in jobs if j.id == top)
-            job.stop_reason = (f"stopped: it wrote {format_size(wrote[top])} {_in_the_last(t1 - t0)}, and the disk had "
-                               f"{format_size(free)} free")  # fmt: skip
+            # Over the time its writes were counted, not all the disk's samples': a job that began a minute ago (#422).
+            job.stop_reason = (f"stopped: it wrote {format_size(wrote[top])} {_in_the_last(t1 - max(t0, since[top]))}, "
+                               f"and the disk had {format_size(free)} free")  # fmt: skip
             if free >= DISK_STOP_FREE:
                 job.stop_reason += f", falling {format_size(round(max(last, lately)))} a second"
             job.stop_requested = now
@@ -2526,7 +2527,10 @@ class Daemon:
         if top is not None and wrote[top] >= drop / 2:
             j = next((j for j in jobs if j.id == top), None) or self.store.get_job(top)
             name = f"job {top} ({j.name})" if j else f"job {top}"
-            told = (f"{name[0].upper()}{name[1:]} wrote {format_size(wrote[top])} {_in_the_last(t1 - t0)}, "
+            # Since its writes were first counted, not over the disk's whole window: a job that began 2 minutes
+            # ago and wrote 3.3G was said to have written it "in the last 30 minutes", 15 times too slowly (#422).
+            span = t1 - max(t0, self._writes[top][0][0])
+            told = (f"{name[0].upper()}{name[1:]} wrote {format_size(wrote[top])} {_in_the_last(span)}, "
                     f"and the disk has {format_size(free)} free.")  # fmt: skip
             share = "of it" if wrote[top] <= drop else "in that time, more than the disk lost"  # #367
             return f"{line}: {name} wrote {format_size(wrote[top])} {share}.", (j.session, told) if j else None
