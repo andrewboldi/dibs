@@ -163,6 +163,23 @@ def test_a_drop_over_about_a_minute_is_said_in_words_not_as_1_minutes(make_daemo
     run_until(d, lambda: finished(d, j))
 
 
+def test_a_job_that_began_lately_is_told_what_it_wrote_over_its_own_time(make_daemon, tmp_path):
+    # #422: a job told it "wrote 3.3G in the last 30 minutes" had begun under 2 minutes before: it wrote
+    # about 30 MiB/s, 15 times what the notice let its session think. The span was the disk's window.
+    d = make_daemon()
+    j = submit(d, tmp_path, SLEEP, name="bench")
+    _feed(d, [(1000.0, 9 * GiB, {}), (2680.0, 7 * GiB, {j: 0}), (2800.0, 4 * GiB, {j: 3 * GiB})])
+    notices = d.notices("s1", 2800.0)["notices"]
+    assert [n["message"] for n in notices if n["kind"] == "disk"] == [
+        f"the disk has 4G free, 5G less than 30 minutes ago: job {j} (bench) wrote 3G of it."
+    ]
+    assert [n["message"] for n in notices if n["kind"] == "disk_writer"] == [
+        f"Job {j} (bench) wrote 3G in the last 2 minutes, and the disk has 4G free."
+    ]
+    d.cancel([j])
+    run_until(d, lambda: finished(d, j))
+
+
 def test_dibs_top_shows_the_disk_line(make_daemon, tmp_path):
     d = make_daemon()
     j = submit(d, tmp_path, SLEEP, name="bench")
@@ -193,6 +210,14 @@ def test_a_stop_after_about_a_minute_of_writing_says_the_last_minute(make_daemon
     j = submit(d, tmp_path, SLEEP, name="bench")
     _feed(d, [(1000.0, 3 * GiB, {j: 0}), (1070.0, 800 * MiB, {j: int(2.2 * GiB)})])
     assert job(d, j).stop_reason == "stopped: it wrote 2.2G in the last minute, and the disk had 800M free"
+    run_until(d, lambda: finished(d, j))
+
+
+def test_a_job_stopped_soon_after_it_began_is_said_to_have_written_over_its_own_time(make_daemon, tmp_path):
+    d = make_daemon()  # #422: not over the 5 minutes of the disk's samples that the stop looked at
+    j = submit(d, tmp_path, SLEEP, name="bench")
+    _feed(d, [(1000.0, 3 * GiB, {}), (1240.0, 2 * GiB, {j: 0}), (1300.0, 800 * MiB, {j: int(1.2 * GiB)})])
+    assert job(d, j).stop_reason == "stopped: it wrote 1.2G in the last minute, and the disk had 800M free"
     run_until(d, lambda: finished(d, j))
 
 
