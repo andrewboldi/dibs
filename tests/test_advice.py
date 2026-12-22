@@ -406,6 +406,45 @@ def test_advice_to_ask_for_less_from_other_folders_says_where_its_runs_ran(make_
     run_until(d, lambda: finished(d, new))
 
 
+def test_jobs_canceled_while_they_waited_dont_hide_what_the_scripts_runs_held(make_daemon, tmp_path):
+    # #380: a sweep's runs held up to 2G of GPU memory, and its agent canceled the jobs still waiting. Those were
+    # the script's newest finished jobs, so dibs planned its next sweep, at 1G, from none of the runs, and
+    # didn't say that they had held more.
+    d = make_daemon()
+    script = _script(tmp_path)
+    _runs(d, tmp_path, script, 3, request={"gpus": 1, "vram": 2 * GiB}, peak_vram=2 * GiB)
+    blocker = submit(d, tmp_path, ["sleep", "30"], vram="all", session="s2")
+    waiting = [submit(d, tmp_path, [PY, str(script), f"w{i}"], vram=2 * GiB, session="s1") for i in range(6)]
+    d.cancel(waiting)
+    assert all(job(d, w).started is None for w in waiting)  # canceled while they waited
+    new = submit(d, tmp_path, [PY, str(script), "9"], vram=1 * GiB, session="s1")
+    assert job(d, new).history_vram == 2 * GiB  # planned at what the runs held
+    told = _advice(d)
+    assert any(f"Job {new} asks for 1G of GPU memory" in t and "the last 3 runs of train.py held up to 2G" in t
+               for t in told)  # fmt: skip
+    d.cancel([blocker])
+    run_until(d, lambda: finished(d, new))
+
+
+def test_a_job_replaced_while_it_waited_doesnt_hide_that_the_last_run_was_killed(make_daemon, tmp_path):
+    # #380: a job replaced while it waits is canceled without running, and was its command's newest finished
+    # job: its replacement, asking for the RAM the run before it was killed at, wasn't told.
+    d = make_daemon()
+    script = _script(tmp_path)
+    blocker = submit(d, tmp_path, ["sleep", "30"], vram="all", session="s2")
+    waiting = submit(d, tmp_path, [PY, str(script)], mem=8 * GiB, vram="all", session="s1")
+    d.store.add_job(Job(id=0, name="run", argv=[PY, str(script)], cwd=str(tmp_path), env={}, session="s1",
+                        request=Request(cpus=1, mem=8 * GiB, gpus=0, vram=0, time=600.0), session_label="w·s1",
+                        submitted=1e6, tag=1e6, state=State.FAILED, output="/dev/null", started=1e6, ended=1e6 + 360,
+                        exit_code=137, peak_mem=8 * GiB,
+                        reason="killed: went over its 8G RAM reservation; resubmit with --mem 10G"))  # fmt: skip
+    new = submit(d, tmp_path, [PY, str(script)], mem=8 * GiB, session="s1", replace=waiting)
+    told = _advice(d)
+    assert any(f"Job {new} asks for 8G of RAM" in t and "killed at its 8G RAM limit" in t for t in told)
+    d.cancel([blocker])
+    run_until(d, lambda: finished(d, new))
+
+
 def test_estimates_far_off_either_way_are_told_per_script(make_daemon, tmp_path):
     d = make_daemon()
     short, long = tmp_path / "short.py", tmp_path / "long.py"
