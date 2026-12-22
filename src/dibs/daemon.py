@@ -1763,7 +1763,8 @@ class Daemon:
         """Tell a job's session, once, when the job runs past its estimate and a little more, the planner's "a
         little longer" (#336): agents set their own estimates, and get better at them only if they hear. Time
         asleep doesn't count. With how long its script's last runs that finished well took. At most once an
-        hour per script, so a sweep past its estimates gives one message; each job is looked at once."""
+        hour per script, so a sweep past its estimates gives one message. A job that limit holds back is looked
+        at again, and told once the hour is up if it is still running (#386)."""
         reached = []
         for job in self.store.jobs([State.RUNNING]):
             est = job.request.time
@@ -1772,13 +1773,13 @@ class Daemon:
             ran, line = now - job.started - self._asleep(job), est + max(OVERRUN_FRACTION * est, OVERRUN_MIN)
             if ran <= line:
                 continue
-            job.overrun_told = True
-            reached.append(job)
             script = script_of(job.argv)
             key = f"advised:{job.session}:overrun:{script or ' '.join(job.argv)}"
             if now - float(self.store.get_meta(key) or -math.inf) < ADVISE_EVERY:
-                continue
+                continue  # not marked told: a later tick looks again
             self.store.set_meta(key, repr(now))
+            job.overrun_told = True
+            reached.append(job)
             earlier = (self.store.earlier_runs_of_script(job.cwd, script, limit=ADVISE_RUNS) if script
                        else self.store.earlier_runs(job.cwd, job.argv, limit=ADVISE_RUNS))  # fmt: skip
             took = [r.ended - r.started - (r.asleep or 0.0) for r in earlier
@@ -1797,7 +1798,7 @@ class Daemon:
             else:
                 message += ": estimate closer next time, so dibs can plan around it."
             self._event("advice", {"session": job.session, "job": job.id, "message": message}, now)
-        self.store.update_jobs(reached)  # one commit, however many reached it on this tick (#318)
+        self.store.update_jobs(reached)  # one commit, however many were told on this tick (#318)
 
     def _spare(self, running: list[Job], launch: bool = False) -> tuple[int, int]:
         """RAM the machine really has free beyond what dibs planned, and what must stay free: available
