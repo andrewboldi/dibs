@@ -73,6 +73,14 @@ MAX_RETRIES = 2  # runs again after a resource failure, at most (#84)
 YOUNG = 600.0  # seconds: a job with no earlier runs counts at its whole RAM reservation this long (#86)
 SESSION_RUNS_AGE = 7 * 86400.0  # seconds: how far back a session's runs in other folders count (#229)
 MARGIN_PRESSURE = 5.0  # % memory pressure (some, avg10) under which a job may grow into other jobs' margins (#228)
+OUTPUT_TAIL = 64 * 1024  # bytes at the end of a failed job's output searched for CUDA's out-of-memory error (#382)
+CUDA_OOM = re.compile(  # PyTorch, CuPy, CUDA itself, JAX and TensorFlow; not the kernel's, which is about RAM
+    r"CUDA out of memory|CUDA error: out of memory|CUDA_ERROR_OUT_OF_MEMORY|cudaErrorMemoryAllocation"
+    r"|torch(?:\.cuda)?\.OutOfMemoryError: \S|cupy\.cuda\.memory\.OutOfMemoryError: \S"
+    r"|RESOURCE_EXHAUSTED: Out of memory|OOM when allocating tensor"
+)
+CUDA_HELD = re.compile(r"(?:this process has ([\d.]+) ([KMG])iB memory in use|([\d.]+) ([KMG])iB already allocated)")
+EARLY_WHY = ", in its first minute, so it was likely still growing"
 UNASKED_GPU = 64 * MiB  # bytes a job that asked for no GPU may hold on one: a browser's GPU process (#246)
 SWAP_CUSHION = 2 * GiB  # bytes: with less swap free, RAM under the reserve is a shortage at once (#253)
 RESERVE_PRESSURE = 10.0  # % memory pressure (some, avg10): with RAM under the reserve, a shortage (#253)
@@ -167,6 +175,28 @@ def _ram_kill_reason(job: Job, result: dict) -> str:
         return (f"killed: went over its RAM limit of {format_size(job.ram_limit)} ({format_size(job.request.mem)} "
                 "reserved, the rest grown into RAM nobody reserved)" + _shared_part(job))  # fmt: skip
     return f"killed: went over its {format_size(job.request.mem)} RAM reservation" + _shared_part(job)
+
+
+def _output_tail(path: str, start: int) -> str:
+    """The end of what one run wrote to its output, which begins at `start`; "" if it can't be read."""
+    try:
+        if not os.path.isfile(path):  # never open a pipe: it would stall dibs
+            return ""
+        with open(path, "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(start if start <= size else 0, size - OUTPUT_TAIL))  # smaller: the job emptied it
+            return f.read(OUTPUT_TAIL).decode(errors="replace")
+    except OSError:
+        return ""
+
+
+def _held_by_error(text: str) -> int | None:
+    """The GPU memory the last out-of-memory error says its process held, where it says (PyTorch)."""
+    found = CUDA_HELD.findall(text)
+    if not found:
+        return None
+    new, new_unit, old, old_unit = found[-1]
+    return parse_size(f"{new or old}{new_unit or old_unit}")
 
 
 def _at_own_limit(job: Job, held: int) -> bool:
@@ -2942,7 +2972,7 @@ class Daemon:
                 job.stop_reason = (
                     f"{VRAM_STOP}{format_size_against(used, reserved)} VRAM on GPU {gpu}, "
                     f"reserved {format_size(reserved)}"
-                    + (", in its first minute, so it was likely still growing" if early else "")
+                    + (EARLY_WHY if early else "")
                 )
                 job.stop_requested = now
                 changed = True
@@ -3014,7 +3044,8 @@ class Daemon:
         at_limit = bool(result.get("oom_killed")) and result.get("hit_limit") is not False
         if at_limit:  # it reached its limit, maybe after dibs's last sample: that's what killed it (#127)
             job.peak_mem = max(job.peak_mem or 0, _limit(job))
-        retry = self._retry_with(job, result) if job.cancel_requested is None else None
+        oom = self._gpu_oom(job, result) if job.cancel_requested is None else None
+        retry = self._retry_with(job, result, oom) if job.cancel_requested is None else None
         if retry is not None:
             request, how, reason = retry
             self._retry(job, f"{reason}; retrying" + (f" {how}" if how else ""), request)
@@ -3032,6 +3063,10 @@ class Daemon:
             job.reason = job.stop_reason + more
         elif job.cancel_requested is not None:
             job.reason = "cancelled"
+        elif oom:
+            vram, why = oom
+            same = "the same " if vram == job.request.vram else ""
+            job.reason = f"{why}; resubmit with {same}--vram {self._vram_text(vram)}"
         elif result.get("oom_killed"):
             job.reason = _ram_kill_reason(job, result)
         else:
@@ -3101,7 +3136,33 @@ class Daemon:
             self.store.set_meta(key, repr(now))
             self._event("advice", {"session": job.session, "job": job.id, "message": message}, now)
 
-    def _retry_with(self, job: Job, result: dict) -> tuple[Request, str, str] | None:
+    def _gpu_oom(self, job: Job, result: dict) -> tuple[int, str] | None:
+        """For a job that crashed on CUDA's out-of-memory error (#382), the --vram to run it with and why. It
+        is its own --vram when the card was full: it held no more than it asked for, or no larger ask exists."""
+        start = result.get("output_start")  # None: the launcher of an older dibs, or it never started
+        if not job.request.vram or job.stop_reason is not None or result.get("oom_killed") or not job.exit_code or start is None:
+            return None
+        tail = _output_tail(job.output, start)
+        if not CUDA_OOM.search(tail):
+            return None
+        said = _held_by_error(tail)
+        if said:  # it may have grown past dibs's last sample: this is what later runs are sized from
+            job.peak_vram = max(job.peak_vram or 0, said)
+        held, ask = job.peak_vram, job.request.vram  # with several processes, the error counts only one
+        if not held:
+            return ask, "ran out of GPU memory; dibs didn't see how much it held"
+        if held > ask:
+            total = min((g.vram for g in self.capacity.gpus if g.index in job.gpu_ids), default=None)
+            early = job.ended - (job.started or job.ended) - job.asleep < EARLY_STOP
+            size = vram_to_ask(held, total, early=early)
+            larger = total if size == "all" else parse_size(size)
+            if larger > ask:
+                return larger, (f"ran out of GPU memory: it held {format_size_against(held, ask)}, reserved "
+                                f"{format_size(ask)}" + (EARLY_WHY if early else ""))  # fmt: skip
+        return ask, (f"ran out of GPU memory: the card was full. It held {format_size_against(held, ask)} of the "
+                     f"{format_size(ask)} it reserved")  # fmt: skip
+
+    def _retry_with(self, job: Job, result: dict, oom: tuple[int, str] | None = None) -> tuple[Request, str, str] | None:
         """For a job that failed for a resource reason and may run again: the request to run it with,
         how (after "retrying") and why. None when it isn't such a failure, or it can't fit."""
         if not job.retry:
@@ -3116,6 +3177,10 @@ class Daemon:
             return job.request, "without borrowing", reason
         if len(job.attempts) >= MAX_RETRIES:
             return None
+        if oom:
+            vram, why = oom
+            how = f"with --vram {self._vram_text(vram)}" if vram > job.request.vram else ""
+            return replace(job.request, vram=vram), how, why
         if job.swap_stopped and (mem := self._more_ram(job)):  # sized from what it held in RAM and swap (#257)
             return replace(job.request, mem=mem), f"with --mem {format_size(mem)}", job.stop_reason
         if job.stop_reason and job.retry_vram and job.retry_vram > job.request.vram:

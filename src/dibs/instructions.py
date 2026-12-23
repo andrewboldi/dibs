@@ -147,10 +147,10 @@ call. Read them, and don't filter them out of dibs's output.
 - Add `--retry` when the job is safe to run again from the start, over whatever a stopped try left:
   it resumes from a checkpoint, or repeating it does no harm (not one that appends results, uploads
   or sends something, or one that refuses to start when its output already exists). Then, if it
-  is stopped for going over its VRAM reservation, killed at its RAM limit, or lost when the machine
-  restarts, dibs runs it again by itself, up to twice, with more VRAM or RAM when that was the
-  cause, keeping its id and its place in line; `dibs wait` keeps waiting, and `dibs show ID` lists
-  the tries. That includes a job dibs started early in RAM other jobs reserved but weren't using and
+  is stopped for going over its VRAM reservation, fails on CUDA's out-of-memory error, is killed at
+  its RAM limit, or is lost when the machine restarts, dibs runs it again by itself, up to twice,
+  with more VRAM or RAM when that was the cause, keeping its id and its place in line; `dibs wait`
+  keeps waiting, and `dibs show ID` lists the tries. That includes a job dibs started early in RAM other jobs reserved but weren't using and
   then had to stop to give it back.
 - Without --retry (or once it has run out of retries), such a job fails with a reason that ends with
   the --vram or --mem to resubmit with: use that, not the same request again.

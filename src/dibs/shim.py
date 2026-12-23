@@ -102,11 +102,13 @@ def main(argv: list[str]) -> int:
         except OSError:
             pass
 
-    exit_code, reason = 127, None
+    exit_code, reason, output_start = 127, None, None
     try:
         out = os.open(spec["output"], os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     except OSError as e:
         out, reason = None, f"couldn't start: can't open output file: {e}"
+    if out is not None:
+        output_start = os.fstat(out).st_size  # an -o file may hold earlier runs' output
     if out is not None and not os.path.isdir(spec["cwd"]):
         reason = f"couldn't start: working directory {spec['cwd']} no longer exists"
     elif out is not None:
@@ -163,6 +165,7 @@ def main(argv: list[str]) -> int:
             "peak_mem": peak_mem,
             "cpu_seconds": cpu_seconds,
             "reason": reason,
+            "output_start": output_start,
         },
     )
     return 0
