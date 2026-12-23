@@ -460,6 +460,103 @@ def test_estimates_far_off_either_way_are_told_per_script(make_daemon, tmp_path)
     run_until(d, lambda: finished(d, a) and finished(d, b))
 
 
+# #387, the real sequence: (minutes ran, minutes estimated), of five runs that finished well, newest first, and
+# of three runs of the same script still running.
+DONE_RUNS = ((6.6, 15), (30.6, 30), (2.6, 15), (6.3, 30), (1.6, 15))
+LONG_RUNS = ((164, 10), (115, 30), (45, 30))
+
+
+def _timed_run(d, tmp_path, script, minutes, estimate, *, state=State.DONE, session="s1", ago=600.0):
+    """A run of `script` here that ran `minutes` on a `estimate`-minute estimate and ended `ago` seconds ago,
+    or, with State.RUNNING, has run that long so far."""
+    end = time.time() - (0 if state == State.RUNNING else ago)
+    started = end - minutes * 60
+    return d.store.add_job(Job(
+        id=0, name="run", argv=[PY, str(script), str(minutes)], cwd=str(tmp_path), env={}, session=session,
+        request=Request(cpus=1, mem=GiB, gpus=0, vram=0, time=estimate * 60.0), session_label=f"w·{session}",
+        submitted=started, tag=started, state=state, output="/dev/null", started=started,
+        ended=None if state == State.RUNNING else end, 
+        exit_code=0 if state == State.DONE else None))  # fmt: skip
+
+
+def _timed_submit(d, tmp_path, script):
+    """Submit one more run of `script`, then drop the made-up running ones, which have no process."""
+    resp = d.submit(req_for(tmp_path, [PY, str(script), "new"], mem=GiB, time_=600.0, session="s1"))
+    for j in d.store.jobs([State.RUNNING]):
+        if j.id != resp["job"]["id"] and j.output == "/dev/null":
+            j.state, j.ended = State.CANCELLED, time.time()
+            d.store.update_job(j)
+    run_until(d, lambda: finished(d, resp["job"]["id"]))
+    return resp
+
+
+def _estimate_advice(d):
+    return [m for m in _advice(d) if "--time" in m]
+
+
+@pytest.mark.parametrize("state", [State.RUNNING, State.CANCELLED, State.FAILED])
+def test_runs_past_their_estimates_hold_back_advice_to_shorten_them(make_daemon, tmp_path, state):
+    # #387: at 20:33 on the day, a session was told twice to shorten its estimates while three runs of the script
+    # were at 16.4, 3.8 and 1.5 times theirs. Their median with the done runs is 1.02 (the script's) and, on
+    # the session's line, 73%.
+    d = make_daemon()
+    script = _script(tmp_path)
+    for i, (minutes, estimate) in enumerate(DONE_RUNS):
+        _timed_run(d, tmp_path, script, minutes, estimate, ago=600.0 + i)
+    for minutes, estimate in LONG_RUNS:
+        _timed_run(d, tmp_path, script, minutes, estimate, state=state, ago=900.0)  # older than the done ones
+    resp = _timed_submit(d, tmp_path, script)
+    assert _estimate_advice(d) == []
+    assert resp["estimates"]["jobs"] == 8 and 0.5 < resp["estimates"]["median"] < 1.25
+
+
+def test_without_runs_past_their_estimates_the_advice_to_shorten_them_stays(make_daemon, tmp_path):
+    d = make_daemon()
+    script = _script(tmp_path)
+    for i, (minutes, estimate) in enumerate(DONE_RUNS):
+        _timed_run(d, tmp_path, script, minutes, estimate, ago=600.0 + i)
+    # Runs that ended early in another way, or are still within their estimates, stay out (#387).
+    _timed_run(d, tmp_path, script, 9, 30, state=State.CANCELLED, ago=300.0)
+    _timed_run(d, tmp_path, script, 9, 30, state=State.RUNNING)
+    resp = _timed_submit(d, tmp_path, script)
+    assert _estimate_advice(d) == ["The last 5 runs of train.py took 6m, 30m, 2m, 6m, 1m, against 15m-30m estimates: "
+                                   "a closer --time gets its jobs started sooner."]  # fmt: skip
+    assert resp["estimates"]["jobs"] == 5 and round(resp["estimates"]["median"], 2) == 0.21
+
+
+def test_runs_past_their_estimates_can_say_to_lengthen_them(make_daemon, tmp_path):
+    # The runs that finished well were short, but more of the script's runs went far past their estimates (#387).
+    d = make_daemon()
+    script = _script(tmp_path)
+    for _ in range(5):
+        _timed_run(d, tmp_path, script, 1, 10)
+    for minutes in (30, 40, 50, 60):
+        _timed_run(d, tmp_path, script, minutes, 10, state=State.CANCELLED, ago=900.0)
+    _timed_run(d, tmp_path, script, 90, 10, state=State.RUNNING)
+    _timed_run(d, tmp_path, script, 80, 10, state=State.RUNNING, session="s2")  # the script's, not the session's
+    resp = _timed_submit(d, tmp_path, script)
+    assert _estimate_advice(d) == [
+        "The last 5 runs of train.py that succeeded took 1m, 1m, 1m, 1m, 1m, and 6 more went past their estimates, "
+        "the longest running 1h30m. At least half of all these ran over twice their estimates: a longer --time "
+        "keeps predictions right."
+    ]
+    assert resp["estimates"]["jobs"] == 10 and resp["estimates"]["median"] > 1.25
+
+
+def test_runs_past_their_estimates_in_the_sessions_other_folders_count_too(make_daemon, tmp_path):
+    # A fresh copy of the code is judged by the session's runs in its other folders (#229), running ones too.
+    d = make_daemon()
+    for folder in ("old", "new"):
+        (tmp_path / folder).mkdir()
+    old = _script(tmp_path / "old")
+    for minutes, estimate in DONE_RUNS:
+        _timed_run(d, tmp_path / "old", old, minutes, estimate)
+    for minutes, estimate in LONG_RUNS:
+        _timed_run(d, tmp_path / "old", old, minutes, estimate, state=State.RUNNING)
+    _timed_submit(d, tmp_path / "new", _script(tmp_path / "new"))
+    assert _estimate_advice(d) == []
+
+
 def test_a_loops_identical_submits_give_one_notice_an_hour(make_daemon, tmp_path):
     d = make_daemon()
     script = _script(tmp_path)

@@ -98,7 +98,8 @@ def test_a_run_far_past_an_estimate_its_last_runs_kept_to_may_be_stuck(make_daem
 
 
 def test_a_sweep_of_one_script_past_its_estimates_gives_one_message_an_hour(make_daemon, tmp_path):
-    # Thirty jobs of one script past their estimates on one tick: one message, and each job looked at once.
+    # Thirty jobs of one script past their estimates on one tick: one message, and the rest are left to look
+    # at again once the hour is up (#386), at no cost until then.
     d, now, _ = _clocked(make_daemon)
     script = _script(tmp_path)
     first = _start(d, tmp_path, script, 300.0)
@@ -109,12 +110,79 @@ def test_a_sweep_of_one_script_past_its_estimates_gives_one_message_an_hour(make
     d.store.update_jobs(rest)
     d._tell_overrun(now[0])
     assert len(_advice(d)) == 1
-    assert all(job(d, j.id).overrun_told for j in [job(d, first), *rest])  # told or not, each is looked at once
-    d._tell_overrun(now[0] + 10)
+    assert [job(d, j.id).overrun_told for j in [job(d, first), *rest]] == [True] + [False] * 29
+    assert _syncs(d, lambda: d._tell_overrun(now[0] + 10)) == 0
     assert len(_advice(d)) == 1
     for j in rest:
         j.state, j.ended = State.CANCELLED, now[0]
     d.store.update_jobs(rest)
+    _stop(d, first)
+
+
+def _as_running(d, tmp_path, script, estimate, started):
+    """A job of the script the daemon counts as running since `started`, without a process of its own."""
+    j = job(d, submit(d, tmp_path, ["bash", str(script)], time_=estimate, session="s1"))
+    j.state, j.started, j.sleep_at_start = State.RUNNING, started, 0.0
+    d.store.update_job(j)
+    return j.id
+
+
+def _end(d, j, now):
+    ended = job(d, j)
+    ended.state, ended.ended = State.CANCELLED, now
+    d.store.update_job(ended)
+
+
+def _held_back(make_daemon, tmp_path, n):
+    """A notice about one job of a script at t0, and `n` more jobs of it that pass their estimates 47 minutes
+    later, inside the hour (#386)."""
+    d, now, _ = _clocked(make_daemon)
+    script = _script(tmp_path)
+    first = _start(d, tmp_path, script, 300.0)
+    t0 = now[0] = job(d, first).started + 361
+    d._tell_overrun(t0)
+    late = [_as_running(d, tmp_path, script, 600.0, t0 + 47 * 60 - 661) for _ in range(n)]
+    now[0] = t0 + 47 * 60
+    d._tell_overrun(now[0])
+    assert [e["job"] for e in _advice(d)] == [first]
+    return d, now, t0, first, late
+
+
+def test_a_job_the_hourly_limit_held_back_is_told_once_the_hour_is_up(make_daemon, tmp_path):
+    # #386: on 12-15, two jobs passed their estimates 47 and 51 minutes after a notice about another job of
+    # their script, and were never looked at again, however long they then ran.
+    d, now, t0, first, (late,) = _held_back(make_daemon, tmp_path, 1)
+    d._tell_overrun(t0 + 3599)
+    assert len(_advice(d)) == 1
+    now[0] = t0 + 3600
+    d._tell_overrun(now[0])
+    told = _advice(d)[-1]
+    assert [e["job"] for e in _advice(d)] == [first, late]
+    assert told["message"].startswith(f"Job {late} (run.sh) has run past its 10m estimate (24m so far)"), told
+    d._tell_overrun(t0 + 3 * 3600)
+    assert len(_advice(d)) == 2  # each job is told once
+    _end(d, late, now[0])
+    _stop(d, first)
+
+
+def test_a_held_back_job_that_ended_before_the_hour_was_up_isnt_told(make_daemon, tmp_path):
+    d, now, t0, first, (late,) = _held_back(make_daemon, tmp_path, 1)
+    _end(d, late, t0 + 3000)
+    now[0] = t0 + 3600
+    d._tell_overrun(now[0])
+    assert [e["job"] for e in _advice(d)] == [first]
+    _stop(d, first)
+
+
+def test_several_held_back_jobs_of_one_script_still_give_one_message_an_hour(make_daemon, tmp_path):
+    d, now, t0, first, late = _held_back(make_daemon, tmp_path, 3)
+    for after, told in ((3600, 2), (3660, 2), (7199, 2), (7200, 3), (7260, 3), (10800, 4), (14400, 4)):
+        now[0] = t0 + after
+        d._tell_overrun(now[0])
+        assert len(_advice(d)) == told, after
+    assert [e["job"] for e in _advice(d)] == [first, *late]
+    for j in late:
+        _end(d, j, now[0])
     _stop(d, first)
 
 
