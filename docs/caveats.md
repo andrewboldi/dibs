@@ -27,8 +27,10 @@ What dibs doesn't do, or does only partly. Each item says what happens and what 
   stopped only when it reaches memory another job holds. With `--retry`, dibs then runs it again with
   the advised size, as it does a job killed at its RAM limit or by a restart, up to twice and keeping
   its place in line, but from the start: the work the stopped run did is lost unless the job saves
-  and resumes it. Without `--retry`, the agent resubmits. Reserve the peak plus some
-  headroom. `dibs submit` shows what earlier runs of the same command used.
+  and resumes it. Without `--retry`, the agent resubmits. A job that crashes on CUDA's out-of-memory
+  error before dibs can stop it is treated the same way; dibs knows that error by its wording, so a
+  job that only prints such text and then fails for another reason is taken for one. Reserve the peak
+  plus some headroom. `dibs submit` shows what earlier runs of the same command used.
 - **Estimates only order the queue.** Nothing stops a job for running past its estimate, so
   predictions are only as good as the estimates. An agent that underestimates on purpose would get
   ahead of honest ones. In practice agents overestimate: over the first two hours of real use, jobs
