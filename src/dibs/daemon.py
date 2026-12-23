@@ -3617,7 +3617,18 @@ class Daemon:
             view["mem_in_use"] = self._held.get(job.id, job.request.mem) + self._escaped.get(job.id, 0)
             view["swap_in_use"] = self._swap.get(job.id, 0)
             view["swap_limit"] = swap_limit(job)
+            if job.gpu_idle_since is not None:  # whether the notice of its idle hold has reached anyone (#383)
+                view["notices_read_to"] = self._read_to(job.session, now)
         return view
+
+    def _read_to(self, session: str, now: float) -> float | None:
+        """When the newest notice this session has read was recorded, None if it has read none (#383): a session
+        that runs no command gets no notice, however long its job holds the GPU idle. It was read then or later."""
+        times = [float(v) for key in (f"told:{session}", f"told_advice:{session}") if (v := self.store.get_meta(key))]
+        times += [e["time"] for e in self.store.events(now - TOLD_WINDOW)  # advice read from a job's own folder (#221)
+                  if e["kind"] == "advice" and e.get("session") == session
+                  and self.store.get_meta(f"told_advice_event:{e['event_id']}") is not None]  # fmt: skip
+        return max(times, default=None)
 
     def _swap_shown(self) -> dict | None:
         """The machine's swap for dibs top's swap meter (#309): its size, and what programs outside dibs

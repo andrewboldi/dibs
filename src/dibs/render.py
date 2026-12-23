@@ -236,6 +236,10 @@ def _when_cell(job: dict, now: float) -> str:
         if idle := _idle_now(job, now):  # #180; one whose ask keeps others off the GPU may hold none (#412)
             held = job.get("gpu_idle_held")
             cell += f"; GPU idle {format_duration(idle)}" + (f", holding {format_size(held)}" if held else "")
+            if "notices_read_to" in job:  # #383; an older daemon sends none
+                read = job["notices_read_to"]
+                cell += (f"; the newest notice its session has read is from {clock(read, now)}" if read
+                         else "; its session hasn't read any of dibs's notices")  # fmt: skip
         return cell
     if state == "queued":
         if job.get("held"):  # #342; queue says the user's why once, below the table, a disk's here (#378)
@@ -709,11 +713,14 @@ def _grid(several: bool, name_w: int = _NAME_W) -> tuple[int, int, int]:
     return numbers, vram, numbers + 3 + 1 + 5 + 1 + vram + 2 + _WHEN_W + 2
 
 
-def _name_width(jobs: list[dict], inner: int, several: bool) -> int:
+def _name_width(jobs: list[dict], inner: int, several: bool, now: float) -> int:
     """The name column: as wide as the longest name shown, from _NAME_W up to _NAME_MAX, leaving each
-    row _PLAN_MIN for its bar or timeline and its reason (#143)."""
+    row _PLAN_MIN for its bar or timeline and its reason (#143), or a running row the room for its bar and what
+    it says of an idle hold (#383)."""
     longest = max((len(_what(j)) for j in jobs), default=0)
-    room = inner - _grid(several, 0)[2] - _PLAN_MIN
+    notes = [_PROGRESS_W + len(_idle_note(j, idle, now)) for j in jobs
+             if j["state"] == "running" and (idle := _idle_now(j, now))]  # fmt: skip
+    room = inner - _grid(several, 0)[2] - max([_PLAN_MIN, *notes])
     return max(_NAME_W, min(longest, _NAME_MAX, room))
 
 
@@ -749,8 +756,18 @@ def _running_row(job: dict, now: float, several: bool, name_w: int = _NAME_W) ->
         done = round(min(1.0, max(0.0, 1 - left / estimate)) * _PROGRESS_W) if estimate else 0
     line.add("▰" * done, _WARN_SGR if over else _job_color(job["id"])).add("▱" * (_PROGRESS_W - done), "2")
     if idle := _idle_now(job, now):  # holding GPU memory with the GPU idle (#180)
-        line.add(f"  GPU idle {format_duration(idle)}", _WARN_SGR)
+        line.add(_idle_note(job, idle, now), _WARN_SGR)
     return line
+
+
+def _idle_note(job: dict, idle: float, now: float) -> str:
+    """What dibs top says after an idle hold's bar: how long (#180), and how far its session has read dibs's
+    notices (#383), in few words."""
+    note = f"  GPU idle {format_duration(idle)}"
+    if "notices_read_to" not in job:  # an older daemon
+        return note
+    read = job["notices_read_to"]
+    return note + (f", read to {clock(read, now)}" if read else ", read nothing")
 
 
 def _reserved(job: dict) -> int:
@@ -888,7 +905,7 @@ def _sections(snapshot: dict, width: int, names: dict) -> tuple[list[_Line], lis
     queued = [j for j in snapshot["jobs"] if j["state"] == "queued"]
     inner = max(1, width - 4)
     several = len(cap["gpus"]) > 1
-    name_w = _name_width(running + queued, inner, several)
+    name_w = _name_width(running + queued, inner, several, now)
     numbers, vram_w, graphic = _grid(several, name_w)
     body: list[tuple[_Line, bool]] = []
     if not running and not queued:

@@ -126,7 +126,7 @@ def test_a_job_whose_ask_keeps_others_off_an_idle_gpu_is_an_idle_hold(make_daemo
         f"Job {holder} has 4.5G of GPU memory set aside and holds {holds}, with the GPU idle for 10m, while 1 job "
         "waits for GPU memory. dibs keeps what a job asked for set aside until it ends."
     )
-    assert _when_cell(d.show(holder)["job"], now[0]).endswith(f"; {shown}")
+    assert f"; {shown}; the newest notice" in _when_cell(d.show(holder)["job"], now[0])
     assert re.search(rf"\b{re.escape(shown.replace(', holding ', ' ('))}(\)|,|$)", render_show(d.show(holder)["job"], now[0]), re.M)
     _end(d, go, holder, waiting)
 
@@ -352,3 +352,62 @@ def test_a_job_whose_processes_left_the_gpu_at_a_suspend_isnt_told_its_gpu_work_
         now[0] += 30
     assert _idle_notices(d, "s1", now[0]) == []
     _end(d, go, holder)
+
+
+def test_queue_and_top_say_how_far_an_idle_holds_session_has_read_its_notices(make_daemon, tmp_path):
+    # #383: an agent's session ran no command for 5 hours, so the notices of its two idle holds reached no one, and
+    # nothing showed it.
+    from dibs.render import clock, render_queue, render_top
+
+    d, now, go, holder, waiting = _idle_holder(make_daemon, tmp_path)
+
+    def shown():
+        return render_queue(d.snapshot(), color=False), render_top(d.snapshot(), width=100, height=40, color=False)
+
+    d.tick()
+    queue, top = shown()
+    assert "notice" not in queue and "read" not in top  # not idle long enough to count yet
+    now[0] += 600
+    d.tick()
+    queue, top = shown()
+    assert "GPU idle 10m, holding 6.3G; its session hasn't read any of dibs's notices" in queue
+    assert "GPU idle 10m, read nothing" in top
+    told_at = now[0]
+    now[0] += 120
+    assert _idle_notices(d, "s1", now[0])
+    queue, top = shown()
+    at = clock(told_at, now[0])
+    assert f"GPU idle 12m, holding 6.3G; the newest notice its session has read is from {at}" in queue
+    assert f"GPU idle 12m, read to {at}" in top
+    _end(d, go, holder, waiting)
+
+
+def test_an_advice_notice_read_from_the_jobs_folder_counts_as_read(make_daemon, tmp_path):
+    # #383: dibs records advice told to a command from a folder apart from the other notices.
+    d, now, go, holder, waiting = _idle_holder(make_daemon, tmp_path)
+    d._event("advice", {"session": "s1", "job": holder, "message": "advice"}, now[0])
+    at = now[0]
+    assert d.notices("s1", now[0], cwd=str(tmp_path))["notices"]
+    d.tick()
+    now[0] += 600
+    d.tick()
+    assert d.show(holder)["job"]["notices_read_to"] == at
+    _end(d, go, holder, waiting)
+
+
+@pytest.mark.parametrize("width", [100, 120, 200])
+def test_top_keeps_what_an_idle_holds_session_read_beside_a_long_title(width):
+    from test_top import NOW, lines_of, view
+
+    from dibs.model import State
+    from dibs.render import clock
+
+    row = view(7, "train", State.RUNNING, 4, 8 * GiB, 6 * GiB, 3600, started=NOW - 1800, expected_end=NOW + 1800,
+               gpu_ids=[0], gpu_idle_since=NOW - 720, gpu_idle_held=2 * GiB, notices_read_to=NOW - 900,
+               )  # fmt: skip
+    row["title"] = "Train the reward model on the second set of preference pairs"
+    snap = {"now": NOW, "jobs": [row], "capacity": {"cpus": list(range(24)), "mem": 32 * GiB,
+            "gpus": [{"index": 0, "uuid": "GPU-0", "name": "Fake GPU", "vram": 8 * GiB}]}}  # fmt: skip
+    (line,) = [l for l in lines_of(snap, width=width) if "GPU idle" in l]
+    assert f"▱  GPU idle 12m, read to {clock(NOW - 900, NOW)}" in line or f"▰  GPU idle 12m, read to {clock(NOW - 900, NOW)}" in line
+    assert len(line) == width
