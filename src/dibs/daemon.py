@@ -26,7 +26,7 @@ import sys
 import time
 from collections import deque
 from dataclasses import asdict, replace
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 
 from dibs import __version__, build_id, guard, launcher, procs, snapshot
@@ -95,6 +95,8 @@ DISK_STOP_AHEAD = 3.0  # seconds: a disk that would be full this soon, at the ra
 DISK_STOP_NEXT = 2.0  # seconds: or this soon at the rate of the last second alone, too fast to watch for another (#362)
 DISK_HOLD_FOR = 1800.0  # seconds: a session whose job was named for filling a low disk starts no new job on it (#378)
 DISK_REPEAT = 1.1  # a fast drop up to this many times one the disk got back in DISK_STOP_WINDOW is a repeat of it (#388)
+DISK_PANE_WROTE = GiB // 2  # bytes: a terminal whose programs wrote this much in DISK_STOP_WINDOW of a low disk's drop is told (#417)
+DISK_PANE_BACK = 60.0  # seconds: the disk's space must be down all of this long, not given back at once
 PRESSURE_LIMIT = 10.0  # percent (PSI some avg10): above it, no job starts on borrowed RAM
 EVICT_PRESSURE = procs.SHORT_PRESSURE  # percent: memory pressure this high for EVICT_AFTER stops a borrower (#114)
 EVICT_AFTER = 10.0  # seconds
@@ -453,6 +455,11 @@ class Daemon:
         self.panes = panes
         self._pane_samples: dict[str, deque[tuple[float, int]]] = {}  # pane cgroup -> (time, CPU µs)
         self._panes_at = -math.inf
+        self._pane_counts: dict[str, dict[int, int]] = {}  # pane cgroup -> each process's bytes written (#417)
+        # pane cgroup -> (the look before, the look, bytes written between, by program)
+        self._pane_writes: dict[str, deque[tuple[float, float, int, dict[str, int]]]] = {}
+        self._pane_written_at: dict[str, float] = {}
+        self._told_writers: dict[str, float] = {}  # pane cgroup -> when last told of its writes
         self._told_programs: dict[tuple[str, str], float] = {}  # (pane cgroup, program) -> when last told
         self._beside: dict[int, tuple[float, float, float]] = {}  # job -> (time, machine busy, its own CPU)
         # For dibs top (#120): (time, machine busy, jobs' own CPU, the jobs, time asleep) samples, and
@@ -2231,6 +2238,53 @@ class Daemon:
             self._event("heavy", event, now)
             log.info("told the agent in %s: %s kept %.0f cores busy outside dibs", path.rsplit("/", 1)[-1],
                      event["command"], cores)  # fmt: skip
+        self._watch_pane_writes(now, seen)
+
+    def _watch_pane_writes(self, now: float, seen: Collection[str]) -> None:
+        """Tell an agent when its terminal's programs wrote most of what filled a low disk outside dibs
+        (#417): the terminal that wrote the most over DISK_STOP_WINDOW, if that's DISK_PANE_WROTE or more,
+        the disk is still down by half of it, and the jobs didn't write half of the drop. At most once an
+        hour per terminal. Nothing is stopped."""
+        for gone in set(self._pane_counts) - set(seen):
+            del self._pane_counts[gone], self._pane_writes[gone], self._pane_written_at[gone]
+        for path in seen:
+            counts, wrote, programs = guard.pane_writes(path, self._pane_counts.get(path), self.config.guard_allow_folders)
+            samples = self._pane_writes.setdefault(path, deque())
+            if wrote:
+                samples.append((self._pane_written_at[path], now, wrote, programs))
+            while samples and samples[0][1] <= now - DISK_STOP_WINDOW:
+                samples.popleft()
+            self._pane_counts[path], self._pane_written_at[path] = counts, now
+        low = [(s[-1][1], dev) for dev, s in self._disk.items() if s and s[-1][1] < DISK_LOW]
+        totals = {path: sum(s[2] for s in samples) for path, samples in self._pane_writes.items()}
+        top = max(totals, key=totals.__getitem__, default=None)
+        if not low or top is None or totals[top] < DISK_PANE_WROTE:
+            return
+        if now - self._told_writers.get(top, -math.inf) < TELL_EVERY:
+            return
+        free, dev = min(low)
+        since = self._pane_writes[top][0][0]
+        before = self._free_at(dev, since)
+        # The most free lately: a scratch file written and deleted within seconds gave its space back.
+        most = max(f for t, f in self._disk[dev] if t >= now - DISK_PANE_BACK or t == self._disk[dev][-1][0])
+        if before is None or before - most < totals[top] / 2:
+            return
+        jobs = 0
+        for counted in self._writes.values():
+            then = [w for t, w in counted if t >= since - DISK_EVERY]
+            jobs += then[-1] - then[0] if then else 0
+        if jobs >= (before - most) / 2:  # the drop is mostly the jobs' own
+            return
+        by: dict[str, int] = {}
+        for *_, programs in self._pane_writes[top]:
+            for name, size in programs.items():
+                by[name] = by.get(name, 0) + size
+        event = guard.disk_notice(top, max(by, key=by.__getitem__, default=None), totals[top], _in_the_last(now - since), free)
+        if event is None:
+            return
+        self._told_writers[top] = now
+        self._event("disk_writer", event, now)
+        log.info("told the agent in %s: %s", top.rsplit("/", 1)[-1], event["message"])
 
     def _relieve_shortage(self, now: float) -> None:
         """While the machine stays short of memory, stop one program per stretch of shortage: a program

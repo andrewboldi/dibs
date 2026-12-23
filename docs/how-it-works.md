@@ -190,6 +190,10 @@ is writing it nearly full is stopped. A fast drop no bigger than one the disk go
 notice or a stop, in the last 30 minutes, starts no new job in a folder on that disk until it is
 over 5G free again (#378). Its running jobs go on, and other sessions' jobs are unaffected.
 `dibs queue` and `dibs show` say why a held job waits.
+When the drop comes mostly from outside dibs, the terminal whose programs wrote the most in the
+last 10 minutes is told, at most once an hour: if they wrote 0.5G or more and the disk has been down
+by half of that for a minute, so scratch files deleted at once draw nothing (#417). Nothing outside
+dibs is stopped, and programs in `guard_allow_folders` are left out.
 
 **A laptop's sleep.** GPU work running when the machine sleeps may not come back: the NVIDIA
 driver's save of GPU memory can fail, leaving the job spinning with its memory held and the GPU
