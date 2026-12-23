@@ -394,7 +394,8 @@ def test_relative_path_entries_are_looked_up_from_the_jobs_folder(daemon, tmp_pa
 def test_peak_ram_is_memory_in_use_not_file_cache(daemon, tmp_path, monkeypatch):
     # Issue #32: memory.peak counts page cache, so a job that wrote big scratch files looked like it
     # had filled its reservation ("RAM 13G of 13G"). dibs keeps the peak of anon + shmem instead.
-    job_id = submit(daemon, tmp_path, [PY, "-c", "import time; time.sleep(3)"])
+    go = tmp_path / "go"  # the job runs until the test lets it end, however slow the runner (#427)
+    job_id = submit(daemon, tmp_path, [PY, "-c", f"import os, time\nwhile not os.path.exists({str(go)!r}): time.sleep(0.02)"])
     run_until(daemon, lambda: job(daemon, job_id).shim_pid)
     daemon.tick()
     assert job(daemon, job_id).peak_mem is None  # no scope of its own: nothing to read
@@ -418,6 +419,7 @@ def test_peak_ram_is_memory_in_use_not_file_cache(daemon, tmp_path, monkeypatch)
     # The launcher reports memory.peak, cache and all; the sampled peak wins.
     real_read_exit = launcher.read_exit
     monkeypatch.setattr(launcher, "read_exit", lambda paths, i: (r := real_read_exit(paths, i)) and {**r, "peak_mem": 13 * GiB})
+    go.touch()
     run_until(daemon, lambda: finished(daemon, job_id))
     assert job(daemon, job_id).peak_mem == 4 * GiB
 
@@ -886,6 +888,11 @@ def test_submit_tells_the_session_how_its_estimates_compared(daemon, tmp_path):
     assert "estimates" not in daemon.submit(req(tmp_path, [PY, "-c", "pass"], session="s2"))  # too few to say
 
 
+def _b_ends(tmp_path):
+    """Ends job B of _borrowing, while A runs on."""
+    (tmp_path / "b-ends").touch()
+
+
 def _borrowing(make_daemon, tmp_path, monkeypatch, *, ran, pressure=0.0, config=None, now=None, retry=True,
                meminfo=None, mem=8 * GiB):  # fmt: skip
     """Job A reserves 12G of 16G and has used 2G after `ran` seconds; job B then asks for `mem`, 8G. With
@@ -901,7 +908,11 @@ def _borrowing(make_daemon, tmp_path, monkeypatch, *, ran, pressure=0.0, config=
     d.tick()
     now[0] += ran
     d.tick()
-    b = submit(d, tmp_path, [PY, "-c", "import time; time.sleep(3)"], mem=mem, retry=retry)
+    # B, like A, runs until the test lets it end: a B that ended by itself after a few seconds was gone before
+    # a slow runner's ticks got to it, so dibs had nothing to stop (#427). go ends both; _b_ends ends B alone.
+    ends = [str(go), str(tmp_path / "b-ends")]
+    b = submit(d, tmp_path, [PY, "-c", f"import os, time\nwhile not any(map(os.path.exists, {ends!r})): time.sleep(0.02)"],
+               mem=mem, retry=retry)  # fmt: skip
     d.tick()
     return d, a, b, go
 
@@ -952,6 +963,7 @@ def test_a_borrower_without_retry_killed_when_the_machine_ran_out_fails_saying_h
         return {**r, "exit_code": 137, "oom_killed": True, "hit_limit": False} if r and i == b else r
 
     monkeypatch.setattr(launcher, "read_exit", read_exit)
+    _b_ends(tmp_path)  # and its exit reads as the kernel's kill
     run_until(d, lambda: finished(d, b))
     j = job(d, b)
     assert j.state == State.FAILED
@@ -992,6 +1004,7 @@ def test_a_borrower_killed_when_the_machine_ran_out_is_retried_without_borrowing
         return {**r, "exit_code": 137, "oom_killed": True, "hit_limit": False} if r and i == b else r
 
     monkeypatch.setattr(launcher, "read_exit", read_exit)
+    _b_ends(tmp_path)  # and its exit reads as the kernel's kill
     run_until(d, lambda: job(d, b).attempts)
     j = job(d, b)
     assert (j.state, j.no_borrow, j.request.mem) == (State.QUEUED, True, 8 * GiB)
@@ -1016,6 +1029,7 @@ def test_a_borrower_killed_for_borrowing_is_retried_even_out_of_retries(make_dae
         return {**r, "exit_code": 137, "oom_killed": True, "hit_limit": False} if r and i == b else r
 
     monkeypatch.setattr(launcher, "read_exit", read_exit)
+    _b_ends(tmp_path)  # and its exit reads as the kernel's kill
     run_until(d, lambda: len(job(d, b).attempts) == 3)
     assert (job(d, b).state, job(d, b).no_borrow) == (State.QUEUED, True)
     go.touch()

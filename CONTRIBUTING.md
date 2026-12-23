@@ -92,6 +92,10 @@ uv run pytest -q    # about a minute; everything must pass
   programs' GPU processes. Never run `dibs setup` against your real `$HOME` in a test.
 - When an agent runs the suite, run it in a throwaway scope, so a broken test can't reach the
   agent's own processes: `systemd-run --user --scope --quiet --collect -- uv run pytest -q`.
+- A test whose job is a real process must keep it running until the test lets it end (have it wait
+  for a file, as `_job_holding` in `tests/test_daemon.py` does), and must accept a stop that dibs
+  has already seen through. Check such tests with `DIBS_TEST_SLOW_TICK=1 uv run pytest -q FILE`:
+  each daemon tick then waits a second first, as on a slow CI runner.
 
 ## Write the code
 
