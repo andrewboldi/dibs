@@ -8,7 +8,7 @@ from conftest import capacity, run_until
 from test_daemon import PY, finished, job, submit
 from test_notice_cost import _decoded
 
-from dibs.daemon import OVER_ASK_LOOK, TRIED_LESS_AGE
+from dibs.daemon import TRIED_LESS_AGE
 from dibs.model import State
 from dibs.units import GiB, MiB
 
@@ -191,9 +191,9 @@ def test_another_session_isnt_told(make_daemon, tmp_path):
 
 
 def test_the_advice_reads_as_little_after_a_busy_day_as_after_a_quiet_one(make_daemon, tmp_path, monkeypatch):
-    # It reads a script's OVER_ASK_LOOK newest runs at most, however many there are (#351).
+    # It reads back only until it has the runs it needs, however many there are (#351, #406).
     d, now = _blocked(make_daemon, tmp_path)
-    quiet = _ran(d, tmp_path, [_run()] * OVER_ASK_LOOK)
+    quiet = _ran(d, tmp_path, [_run()] * 15)
     few = _decoded(monkeypatch, lambda: d._advise_used(quiet, now[0]))
     busy = _ran(d, tmp_path, [_run()] * 40)
     many = _decoded(monkeypatch, lambda: d._advise_used(busy, now[0] + 7200))
@@ -208,3 +208,14 @@ def test_a_job_that_finished_well_is_looked_at_and_one_that_failed_isnt(make_dae
     bad = submit(d, tmp_path, [PY, "-c", "import sys; sys.exit(3)"])
     run_until(d, lambda: finished(d, ok) and finished(d, bad))
     assert looked == [ok]
+
+
+def test_a_burst_of_failed_starts_doesnt_hide_the_runs_that_finished(make_daemon, tmp_path):
+    # #406: the runs that finished well were looked for among the script's newest runs of any kind.
+    d, now = _blocked(make_daemon, tmp_path)
+    _ran(d, tmp_path, [_run(), _run()])
+    _ran(d, tmp_path, [_run(70 * MiB, ran=2.0, state=State.FAILED)] * 18)
+    last = _ran(d, tmp_path, [_run()])
+    d._advise_used(last, now[0])
+    (told,) = _advice(d)
+    assert told["message"].endswith("The last 3 runs of run.sh peaked at 400M at most: --mem 512M would do."), told

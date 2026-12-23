@@ -7,7 +7,7 @@ private to the user. Only the daemon opens it.
 import json
 import os
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 from dibs.model import TERMINAL, Job, State, job_from_dict, job_to_dict, script_name, script_of
@@ -129,34 +129,38 @@ class Store:
                 rows,
             )
 
-    def earlier_runs(self, cwd: str, argv: list[str], limit: int = 3) -> list[Job]:
-        """Finished runs of this command in this folder, newest first."""
+    def _newest(self, where: str, args: tuple, limit: int, keep: Callable[[Job], object] | None) -> list[Job]:
+        """The newest `limit` finished jobs matching `where` that `keep` accepts, newest first. It reads back until
+        it has that many or none are left: cut to `limit` first, a burst of runs `keep` refuses would hide the
+        ones before it (#406)."""
         marks = ",".join("?" * len(_TERMINAL))
         rows = self._db.execute(
-            f"SELECT data FROM jobs WHERE command = ? AND state IN ({marks}) AND {_RAN} ORDER BY ended DESC, id DESC LIMIT ?",
-            (_command(cwd, argv), *_TERMINAL, _CANCELLED, limit),
-        ).fetchall()
-        return [job_from_dict(json.loads(r[0])) for r in rows]
+            f"SELECT data FROM jobs WHERE {where} AND state IN ({marks}) AND {_RAN} ORDER BY ended DESC, id DESC",
+            (*args, *_TERMINAL, _CANCELLED),
+        )
+        runs: list[Job] = []
+        for (data,) in rows:
+            job = job_from_dict(json.loads(data))
+            if keep is None or keep(job):
+                runs.append(job)
+                if len(runs) == limit:
+                    break
+        rows.close()
+        return runs
 
-    def earlier_runs_of_script(self, cwd: str, script: str, limit: int = 3) -> list[Job]:
+    def earlier_runs(self, cwd: str, argv: list[str], limit: int = 3, keep=None) -> list[Job]:
+        """Finished runs of this command in this folder, newest first; with `keep`, only those it accepts."""
+        return self._newest("command = ?", (_command(cwd, argv),), limit, keep)
+
+    def earlier_runs_of_script(self, cwd: str, script: str, limit: int = 3, keep=None) -> list[Job]:
         """Finished runs of this script in this folder, with any arguments, newest first."""
-        marks = ",".join("?" * len(_TERMINAL))
-        rows = self._db.execute(
-            f"SELECT data FROM jobs WHERE script = ? AND state IN ({marks}) AND {_RAN} ORDER BY ended DESC, id DESC LIMIT ?",
-            (json.dumps([cwd, script]), *_TERMINAL, _CANCELLED, limit),
-        ).fetchall()
-        return [job_from_dict(json.loads(r[0])) for r in rows]
+        return self._newest("script = ?", (json.dumps([cwd, script]),), limit, keep)
 
-    def earlier_runs_in_session(self, session: str, name: str, since: float, limit: int = 3) -> list[Job]:
+    def earlier_runs_in_session(self, session: str, name: str, since: float, limit: int = 3, keep=None) -> list[Job]:
         """Finished runs of a script of this file name (see _script_name) by this session, in any folder,
         that ended at or after `since`, newest first (#229)."""
-        marks = ",".join("?" * len(_TERMINAL))
-        rows = self._db.execute(
-            f"SELECT data FROM jobs WHERE script_name = ? AND state IN ({marks}) AND {_RAN} AND ended >= ? "
-            "AND json_extract(data, '$.session') = ? ORDER BY ended DESC, id DESC LIMIT ?",
-            (name, *_TERMINAL, _CANCELLED, since, session, limit),
-        ).fetchall()
-        return [job_from_dict(json.loads(r[0])) for r in rows]
+        where = "script_name = ? AND ended >= ? AND json_extract(data, '$.session') = ?"
+        return self._newest(where, (name, since, session), limit, keep)
 
     def tried_less(self, cwd: str, argv: list[str], session: str, mem: int, since: float, within: float) -> bool:
         """Whether a run of this command here, of its script here with any arguments, or of a script of the same

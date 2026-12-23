@@ -1,6 +1,8 @@
 """Telling an agent, at its other dibs commands, when a request doesn't match how the same script ran
 before (#169): told once, at most once an hour per script for each kind."""
 
+import hashlib
+import os
 import time
 
 import pytest
@@ -10,11 +12,14 @@ from test_daemon import PY, finished, job, submit
 from test_daemon import req as req_for
 
 from dibs.model import Job, Request, State
+from dibs.render import render_submit
 from dibs.units import GiB, MiB
 
 
 def _runs(d, tmp_path, script, n, *, request=None, ran=480.0, state=State.DONE, start=1_000_000.0, args=None, **fields):
     """n finished runs of `script` here, newest last: each with its own argument, or all with `args`."""
+    if script.is_file():  # as submit records it: what a run in another folder is matched on (#389)
+        fields.setdefault("script_hash", hashlib.sha256(script.read_bytes()).hexdigest())
     req = {"cpus": 1, "mem": 5 * GiB, "gpus": 0, "vram": 0, "time": 600.0, **(request or {})}
     for i in range(n):
         t = start + i * 1000
@@ -222,11 +227,11 @@ def test_a_smaller_gpu_ask_is_suggested_down_to_the_smallest_a_run_finished_with
 
 
 def test_gpu_advice_says_when_a_run_at_a_smaller_ask_failed(make_daemon, tmp_path):
-    # #398, from #391's runs: three at 6G finished at a 1.5G peak, then two at 2G failed after about a minute.
+    # #398, from #391's runs: five at 6G finished at a 1.5G peak, then two at 2G failed within a minute.
     d = make_daemon()
     script = _script(tmp_path)
     start = time.time() - 86400
-    _runs(d, tmp_path, script, 3, request={"gpus": 1, "vram": 6 * GiB}, peak_vram=int(1.49 * GiB), start=start)
+    _runs(d, tmp_path, script, 5, request={"gpus": 1, "vram": 6 * GiB}, peak_vram=int(1.49 * GiB), start=start)
     _runs(d, tmp_path, script, 2, request={"gpus": 1, "vram": 2 * GiB}, peak_vram=200 * MiB, state=State.FAILED,
           ran=55.0, start=start + 5000)  # fmt: skip
     last = max(j.id for j in d.store.jobs() if j.state == State.FAILED)
@@ -333,8 +338,8 @@ def test_no_advice_to_leave_gpu_memory_out_when_the_commands_own_runs_used_it(ma
 
 
 def test_gpu_advice_from_a_run_in_another_folder_names_it_and_suggests_no_larger_ask(make_daemon, tmp_path):
-    # #389: a job asking for 3G was planned at 7.2G from the session's run, 27 hours before in another folder, of
-    # another script with the same file name, and told that --vram 8G "would ask for it". It peaked at 2.6G.
+    # #389: a job asking for 3G was planned at 7.2G from the session's run, 27 hours before in another folder, and
+    # told that --vram 8G "would ask for it". It peaked at 2.6G.
     d = make_daemon()
     for folder in ("old", "new"):
         (tmp_path / folder).mkdir()
@@ -390,8 +395,8 @@ def test_a_job_over_other_folders_runs_that_show_no_gpu_peak_submits(make_daemon
 
 
 def test_advice_to_ask_for_less_from_other_folders_says_where_its_runs_ran(make_daemon, tmp_path):
-    # #389: advice to ask for less came from five runs of three other scripts with the same file name, and one of
-    # the jobs told then used several times what it said would do.
+    # #389: advice to ask for less came from five runs in other folders, and one of the jobs told then used several
+    # times what it said would do.
     d = make_daemon()
     for folder in ("old", "new"):
         (tmp_path / folder).mkdir()
@@ -599,3 +604,194 @@ def test_a_job_knows_the_longest_earlier_run_of_its_script_with_its_estimate(mak
     fewer = submit(d, tmp_path, [PY, str(script), "9"], time_=1200.0)  # only 2 runs with this estimate
     assert job(d, fewer).history_longest is None
     run_until(d, lambda: finished(d, new) and finished(d, fewer))
+
+
+def _burst(d, tmp_path, script, *, start=1_100_000.0, **fields):
+    """18 newer runs of `script` that failed within 2 s or were canceled, none of which showed GPU use (#406)."""
+    request = {"gpus": 1, "vram": 2 * GiB}
+    _runs(d, tmp_path, script, 9, request=request, peak_vram=0, peak_mem=60 * MiB, ran=2.0, state=State.FAILED,
+          start=start, **fields)  # fmt: skip
+    _runs(d, tmp_path, script, 9, request=request, peak_vram=None, peak_mem=60 * MiB, ran=1.0, state=State.CANCELLED,
+          start=start + 20_000, **fields)  # fmt: skip
+
+
+@pytest.mark.parametrize("args", [None, ["9"]], ids=["the script's", "the command's"])
+def test_a_burst_of_runs_that_failed_at_once_doesnt_erase_what_the_runs_before_held(make_daemon, tmp_path, args):
+    # #406: a batch's first 18 jobs failed within 2 s each or were canceled. They were the script's newest finished
+    # runs, so its next jobs were planned as if it had never run, though its runs had held 6.04G.
+    d = make_daemon()
+    script = _script(tmp_path)
+    held = int(6.04 * GiB)
+    _runs(d, tmp_path, script, 5, args=args, request={"gpus": 1, "vram": 7 * GiB}, peak_vram=held, peak_mem=3 * GiB)
+    _burst(d, tmp_path, script, args=args)
+    new = submit(d, tmp_path, [PY, str(script), "9"], vram=2 * GiB, mem=4 * GiB, time_=600.0, session="s1")
+    assert job(d, new).history_vram == held
+    assert job(d, new).history_mem == 3 * GiB  # its RAM history reads back the same way
+    assert job(d, new).history_longest == 480.0  # and how long runs with its estimate took
+    run_until(d, lambda: finished(d, new))
+
+
+def test_advice_reads_past_a_burst_of_runs_that_failed_at_once(make_daemon, tmp_path):
+    # #406: the advice read the script's 6 newest runs, of any kind, and only then kept those it could use.
+    d = make_daemon()
+    script = _script(tmp_path)
+    _runs(d, tmp_path, script, 5, request={"gpus": 1, "vram": 2 * GiB}, peak_vram=200 * MiB, ran=30.0)
+    _burst(d, tmp_path, script)
+    new = submit(d, tmp_path, [PY, str(script), "9"], vram=8 * GiB, session="s1")
+    told = " | ".join(_advice(d))
+    assert "The last 5 runs of train.py held at most 200M of GPU memory" in told
+    assert "The last 5 runs of train.py took 30s, 30s, 30s, 30s, 30s, against 10m estimates" in told
+    run_until(d, lambda: finished(d, new))
+
+
+def test_a_run_that_failed_within_a_minute_doesnt_count_toward_gpu_memory(make_daemon, tmp_path):
+    # #391: a run at a smaller ask failed within a minute at a 0.2G peak, and the next jobs of the same command were
+    # planned from it, though the script's finished runs had held 1.5G.
+    d = make_daemon()
+    script = _script(tmp_path)
+    start = time.time() - 86400
+    _runs(d, tmp_path, script, 5, request={"gpus": 1, "vram": 6 * GiB}, peak_vram=int(1.5 * GiB), start=start)
+    _runs(d, tmp_path, script, 1, args=["9"], request={"gpus": 1, "vram": 2 * GiB}, peak_vram=int(0.2 * GiB),
+          state=State.FAILED, ran=55.0, start=start + 6000)  # fmt: skip
+    new = submit(d, tmp_path, [PY, str(script), "9"], vram=8 * GiB, session="s1")
+    assert job(d, new).history_vram == int(1.5 * GiB)
+    (told,) = _advice(d)
+    assert told.startswith(f"The last 5 runs of train.py held at most 1.5G of GPU memory, and job {new} asks for 8G")
+    run_until(d, lambda: finished(d, new))
+
+
+_VRAM_STOP = "stopped: used 2.2G VRAM on GPU 0, reserved 2G, in its first minute, so it was likely still growing"
+
+
+@pytest.mark.parametrize(
+    "run, counts",
+    [
+        (dict(state=State.DONE, ran=5.0), True),
+        (dict(state=State.FAILED, ran=5.0, reason=_VRAM_STOP), True),  # its peak shows what the script needs
+        (dict(state=State.FAILED, ran=60.0), True),
+        (dict(state=State.CANCELLED, ran=90.0, reason="cancelled"), True),
+        (dict(state=State.FAILED, ran=55.0), False),
+        (dict(state=State.CANCELLED, ran=55.0, reason="cancelled"), False),
+        (dict(state=State.FAILED, ran=55.0, reason="killed: went over its 5G RAM reservation"), False),
+        (dict(state=State.FAILED, ran=55.0, reason="stopped to give back borrowed RAM: the machine was short of memory"),
+         False),
+        (dict(state=State.FAILED, ran=3600.0, asleep=3570.0), False),  # 30 s awake
+    ],
+)  # fmt: skip
+def test_which_runs_count_toward_a_scripts_gpu_memory(make_daemon, tmp_path, run, counts):
+    d = make_daemon()
+    script = _script(tmp_path)
+    _runs(d, tmp_path, script, 1, request={"gpus": 1, "vram": 2 * GiB}, peak_vram=2 * GiB, **run)
+    new = submit(d, tmp_path, [PY, str(script), "9"], vram=GiB, session="s1")
+    assert job(d, new).history_vram == (2 * GiB if counts else None)
+    run_until(d, lambda: finished(d, new))
+
+
+def test_a_run_that_slept_through_its_first_minute_shows_no_ram_need(make_daemon, tmp_path):
+    # #391: the minute a failed run takes to show what it needs is time awake, for RAM as for GPU memory.
+    d = make_daemon()
+    script = _script(tmp_path)
+    _runs(d, tmp_path, script, 1, peak_mem=GiB, state=State.FAILED, ran=3600.0, asleep=3570.0)
+    new = submit(d, tmp_path, [PY, str(script), "9"], session="s1")
+    assert job(d, new).history_mem is None
+    run_until(d, lambda: finished(d, new))
+
+
+def _two_folders(tmp_path, old="pass\n", new="pass\n"):
+    """A script of one name in two folders, with this content in each."""
+    for folder, text in (("old", old), ("new", new)):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "train.py").write_text(text)
+    return tmp_path / "old" / "train.py", tmp_path / "new" / "train.py"
+
+
+@pytest.mark.parametrize("content, held", [("pass\n", int(7.2 * GiB)), ("print('unit tests')\n", None)],
+                         ids=["a copy", "another script"])  # fmt: skip
+def test_only_a_copy_of_the_script_counts_from_the_sessions_other_folders(make_daemon, tmp_path, content, held):
+    # #389: a job asking for 3G was planned at 7.2G from a different script with the same short name, which the
+    # session had run in another folder, and waited 9.4 hours. It peaked at 2.6G.
+    d = make_daemon()
+    old, new = _two_folders(tmp_path, old=content)
+    _runs(d, old.parent, old, 5, request={"gpus": 1, "vram": 8 * GiB}, peak_vram=int(7.2 * GiB), peak_mem=GiB,
+          start=time.time() - 86400)  # fmt: skip
+    resp = d.submit(req_for(new.parent, [PY, "train.py"], vram=3 * GiB, mem=4 * GiB, session="s1"))
+    j = job(d, resp["job"]["id"])
+    assert j.history_vram == held
+    assert j.history_mem == (GiB if held else None)
+    assert bool(resp["earlier"]) == bool(held) and bool(resp["job"].get("sizing")) == bool(held)
+    if not held:
+        assert _advice(d) == []
+    run_until(d, lambda: finished(d, j.id))
+
+
+def test_runs_from_before_scripts_were_recorded_count_only_in_their_own_folder(make_daemon, tmp_path):
+    # #389: nothing says that a run without its script's content recorded ran this script.
+    d = make_daemon()
+    old, new = _two_folders(tmp_path)
+    _runs(d, old.parent, old, 1, request={"gpus": 1, "vram": 8 * GiB}, peak_vram=2 * GiB, script_hash=None,
+          start=time.time() - 86400)  # fmt: skip
+    there = submit(d, new.parent, [PY, "train.py"], vram=GiB, session="s1")
+    here = submit(d, old.parent, [PY, str(old)], vram=GiB, session="s1")
+    assert job(d, there).history_vram is None
+    assert job(d, here).history_vram == 2 * GiB
+    run_until(d, lambda: finished(d, there) and finished(d, here))
+
+
+@pytest.mark.parametrize("kind", ["missing", "fifo"])
+def test_a_job_whose_script_cant_be_read_matches_no_other_folder(make_daemon, tmp_path, kind):
+    # #389: submit reads the script to record what it holds; reading a pipe would hang the daemon.
+    d = make_daemon()
+    old, new = _two_folders(tmp_path)
+    _runs(d, old.parent, old, 1, request={"gpus": 1, "vram": 8 * GiB}, peak_vram=2 * GiB, start=time.time() - 86400)
+    new.unlink()
+    if kind == "fifo":
+        os.mkfifo(new)
+    there = submit(d, new.parent, ["true", "train.py"], vram=GiB, session="s1")
+    assert job(d, there).script_hash is None and job(d, there).history_vram is None
+    run_until(d, lambda: finished(d, there))
+
+
+def test_the_queue_says_when_the_runs_that_held_that_much_were_in_other_folders(make_daemon, tmp_path):
+    # #389: "its earlier runs held that much" didn't say that the run was in another folder.
+    d = make_daemon()
+    old, new = _two_folders(tmp_path)
+    _runs(d, old.parent, old, 1, request={"gpus": 1, "vram": 8 * GiB}, peak_vram=int(7.2 * GiB),
+          start=time.time() - 86400)  # fmt: skip
+    (source,) = [j.id for j in d.store.jobs()]
+    holder = submit(d, tmp_path, ["sleep", "30"], vram=2 * GiB, session="s2")
+    waiting = d.submit(req_for(new.parent, [PY, "train.py"], vram=3 * GiB, session="s1"))["job"]
+    assert waiting["waiting_for"].endswith(
+        f": job {source}, a run of train.py in another folder, held that much, though it asks for 3G"
+    ), waiting["waiting_for"]
+    d.cancel([holder, waiting["id"]])
+
+
+def test_submits_first_line_says_when_the_runs_it_cites_were_in_other_folders(make_daemon, tmp_path):
+    # #389: "Its last 5 runs peaked at 1G" read as runs of the job's own code.
+    d = make_daemon(cap=capacity(mem=8 * GiB))
+    old, new = _two_folders(tmp_path)
+    _runs(d, old.parent, old, 5, peak_mem=GiB, start=time.time() - 86400)
+    holder = submit(d, tmp_path, ["sleep", "30"], mem=5 * GiB, session="s2")
+    waiting = d.submit(req_for(new.parent, [PY, "train.py"], mem=5 * GiB, session="s1"))["job"]
+    first = render_submit(waiting, time.time()).splitlines()[0]
+    assert first.endswith(
+        " The last 5 runs of train.py in this session's other folders (jobs 5, 4, 3, 2 and 1) peaked at 1G: "
+        f"--mem 1G would start it sooner (--replace {waiting['id']} keeps its place)."
+    ), first
+    d.cancel([holder, waiting["id"]])
+
+
+def test_long_runs_of_another_script_in_other_folders_dont_lengthen_estimates(make_daemon, tmp_path):
+    # #389: runs past their estimates count toward the estimate advice (#387), but not those of another script
+    # that only shares the file's name.
+    d = make_daemon()
+    old, new = _two_folders(tmp_path)
+    (tmp_path / "unrelated").mkdir()
+    unrelated = tmp_path / "unrelated" / "train.py"
+    unrelated.write_text("print('unit tests')\n")
+    start = time.time() - 86400
+    _runs(d, old.parent, old, 5, start=start)  # 8m, against 10m estimates
+    _runs(d, unrelated.parent, unrelated, 6, state=State.FAILED, ran=3000.0, start=start + 10_000)
+    there = submit(d, new.parent, [PY, "train.py"], session="s1")
+    assert [m for m in _advice(d) if "estimate" in m] == []
+    run_until(d, lambda: finished(d, there))

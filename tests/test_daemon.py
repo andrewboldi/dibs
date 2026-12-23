@@ -1014,6 +1014,18 @@ def test_submit_reports_earlier_runs_of_the_same_command(daemon, tmp_path):
     assert daemon.submit(req(tmp_path, [PY, "-c", "print(1)"]))["earlier"] == []
 
 
+def test_no_hint_to_leave_gpu_memory_out_from_runs_that_failed_within_a_minute():
+    # #391: a run that failed within a minute may not have reached the GPU yet.
+    from dibs.render import render_earlier
+
+    run = {"id": 7, "state": "failed", "started": 0.0, "ended": 55.0, "cpu_seconds": None, "peak_mem": None,
+           "peak_vram": 0, "reason": None, "argv": ["python", "train.py"],
+           "request": {"cpus": 1, "mem": 1 << 30, "gpus": 1, "vram": 1 << 30, "time": 120.0}}  # fmt: skip
+    assert "leave --vram out" not in render_earlier([run])
+    assert "leave --vram out" in render_earlier([{**run, "ended": 60.0}])
+    assert "leave --vram out" in render_earlier([{**run, "ended": 20.0, "state": "done"}])
+
+
 def test_earlier_runs_render_what_they_used():
     from dibs.render import render_earlier
 
