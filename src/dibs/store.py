@@ -207,14 +207,15 @@ class Store:
             (_command(job.cwd, job.argv), job.id, session, since),
         ).fetchone() is not None
 
-    def done_times(self, session: str, since: float) -> list[tuple]:
-        """(started, ended, time asleep, estimate) of the session's jobs that finished well at or after
-        since, read without decoding each job (#320)."""
+    def run_times(self, session: str, since: float) -> list[tuple]:
+        """(state, started, ended, time asleep, estimate) of the session's jobs that ended at or after since,
+        read without decoding each job (#320)."""
+        marks = ",".join("?" * len(_TERMINAL))
         return self._db.execute(
-            "SELECT json_extract(data, '$.started'), ended, json_extract(data, '$.asleep'), "
+            "SELECT state, json_extract(data, '$.started'), ended, json_extract(data, '$.asleep'), "
             "json_extract(data, '$.request.time') FROM jobs "
-            "WHERE state = ? AND ended >= ? AND json_extract(data, '$.session') = ?",
-            (str(State.DONE), since, session),
+            f"WHERE state IN ({marks}) AND ended >= ? AND json_extract(data, '$.session') = ?",
+            (*_TERMINAL, since, session),
         ).fetchall()
 
     def finished_since(self, t: float) -> list[Job]:

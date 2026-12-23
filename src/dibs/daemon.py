@@ -620,14 +620,51 @@ class Daemon:
         response["earlier_match"] = match
         # How the session's recent estimates compared with real run times (#95): feedback only, the
         # estimate is never rescaled.
-        ratios = [
-            (ended - started - (asleep or 0.0)) / estimate
-            for started, ended, asleep, estimate in self.store.done_times(session, now - 86400)
-            if started and ended and estimate and estimate > 0
-        ]
+        ratios = self._estimate_ratios(session, now)
         if len(ratios) >= 5:
             response["estimates"] = {"jobs": len(ratios), "median": statistics.median(ratios)}
         return response
+
+    def _estimate_ratios(self, session: str, now: float) -> list[float]:
+        """Run time over estimate, sleep left out, of the session's jobs of the past day that finished well,
+        and of those that went past their estimates and ended another way or are still running, at their time
+        so far (#387): the long runs that don't finish well would otherwise leave only the short ones."""
+        ratios = []
+        for state, started, ended, asleep, estimate in self.store.run_times(session, now - 86400):
+            if started and ended and estimate and estimate > 0:
+                ratio = (ended - started - (asleep or 0.0)) / estimate
+                if state == State.DONE or ratio > 1:
+                    ratios.append(ratio)
+        for job in self.store.jobs([State.RUNNING]):
+            if job.session == session and job.started is not None and job.request.time:
+                ratio = self._ran(job, now) / job.request.time
+                if ratio > 1:
+                    ratios.append(ratio)
+        return ratios
+
+    def _past_estimates(self, job: Job, any_folder: bool, now: float) -> list[tuple[Job, float]]:
+        """Runs like `job` that went past their estimates, each with how long it ran, or has run so far (#387):
+        among the OVER_ASK_LOOK newest that ended, however they ended (#351), and those running now. Like it:
+        the same script here, or the same command without one, or with `any_folder`, the session's scripts of
+        the same file name (#229)."""
+        script = script_of(job.argv)
+        if any_folder:
+            name = script_name(job.argv)
+            runs = self.store.earlier_runs_in_session(job.session, name, now - SESSION_RUNS_AGE, limit=OVER_ASK_LOOK)
+            alike = lambda j: j.session == job.session and script_of(j.argv) and script_name(j.argv) == name  # noqa: E731
+        elif script:
+            runs = self.store.earlier_runs_of_script(job.cwd, script, limit=OVER_ASK_LOOK)
+            alike = lambda j: j.cwd == job.cwd and script_of(j.argv) == script  # noqa: E731
+        else:
+            runs = self.store.earlier_runs(job.cwd, job.argv, limit=OVER_ASK_LOOK)
+            alike = lambda j: j.cwd == job.cwd and j.argv == job.argv  # noqa: E731
+        runs += [j for j in self.store.jobs([State.RUNNING]) if alike(j)]
+        timed = [(j, self._ran(j, now)) for j in runs if j.started is not None]
+        return [(j, ran) for j, ran in timed if j.request.time and ran > j.request.time]
+
+    def _ran(self, job: Job, now: float) -> float:
+        """How long a job that started ran, or has run so far, time asleep left out."""
+        return (job.ended or now) - job.started - self._asleep(job)
 
     def _add_owed(self, session: str, delta: float, now: float) -> None:
         if delta:
@@ -1998,6 +2035,11 @@ class Daemon:
         if len(done) >= ADVISE_RUNS:
             took = [r.ended - r.started - (r.asleep or 0.0) for r in done[:ADVISE_RUNS]]
             ratios = sorted(t / r.request.time for t, r in zip(took, done) if r.request.time)
+            done_median = ratios[len(ratios) // 2] if ratios else 1.0
+            # With every other run that went past its estimate, however it ended or if it still runs (#387).
+            counted = {r.id for r in done[:ADVISE_RUNS]}
+            over = [(r, t) for r, t in self._past_estimates(job, elsewhere, now) if r.id not in counted]
+            ratios = sorted(ratios + [t / r.request.time for r, t in over])
             median = ratios[len(ratios) // 2] if ratios else 1.0
             estimates = sorted({r.request.time for r in done[:ADVISE_RUNS]})
             est = format_duration(estimates[0]) + (f"-{format_duration(estimates[-1])}" if len(estimates) > 1 else "")
@@ -2006,8 +2048,15 @@ class Daemon:
             if median < 0.25:
                 said.append(("estimate", f"The last {len(took)} runs of {of} took {times}, against {est} estimates: "
                              "a closer --time gets its jobs started sooner."))  # fmt: skip
-            elif median > 2:
+            elif median > 2 and done_median > 2:
                 said.append(("estimate", f"The last {len(took)} runs of {of} took {times}, over twice their {est} "
+                             "estimates: a longer --time keeps predictions right."))  # fmt: skip
+            elif median > 2:  # the runs that succeeded didn't run that long: the others past their estimates did
+                longest, t = max(over, key=lambda o: o[1])
+                more = f"{len(over)} more went past their estimates" if len(over) > 1 else "1 more went past its estimate"
+                how = "running" if longest.state == State.RUNNING else "which ran"
+                said.append(("estimate", f"The last {len(took)} runs of {of} that succeeded took {times}, and {more}, "
+                             f"the longest {how} {format_duration(t)}. At least half of all these ran over twice their "
                              "estimates: a longer --time keeps predictions right."))  # fmt: skip
         for kind, message in said:
             key = f"advised:{job.session}:{kind}:{script or ' '.join(job.argv)}"
