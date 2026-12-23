@@ -371,14 +371,14 @@ def test_queue_and_top_say_how_far_an_idle_holds_session_has_read_its_notices(ma
     d.tick()
     queue, top = shown()
     assert "GPU idle 10m, holding 6.3G; its session hasn't read any of dibs's notices" in queue
-    assert "GPU idle 10m, read nothing" in top
+    assert "GPU idle 10m, no notices read" in top
     told_at = now[0]
     now[0] += 120
     assert _idle_notices(d, "s1", now[0])
     queue, top = shown()
     at = clock(told_at, now[0])
     assert f"GPU idle 12m, holding 6.3G; the newest notice its session has read is from {at}" in queue
-    assert f"GPU idle 12m, read to {at}" in top
+    assert f"GPU idle 12m, notices read to {at}" in top
     _end(d, go, holder, waiting)
 
 
@@ -396,18 +396,19 @@ def test_an_advice_notice_read_from_the_jobs_folder_counts_as_read(make_daemon, 
 
 
 @pytest.mark.parametrize("width", [100, 120, 200])
-def test_top_keeps_what_an_idle_holds_session_read_beside_a_long_title(width):
+@pytest.mark.parametrize("seconds, idle", [(720, "12m"), (19440, "5h24m")])
+def test_top_keeps_what_an_idle_holds_session_read_beside_a_long_title(width, seconds, idle):
     from test_top import NOW, lines_of, view
 
     from dibs.model import State
     from dibs.render import clock
 
     row = view(7, "train", State.RUNNING, 4, 8 * GiB, 6 * GiB, 3600, started=NOW - 1800, expected_end=NOW + 1800,
-               gpu_ids=[0], gpu_idle_since=NOW - 720, gpu_idle_held=2 * GiB, notices_read_to=NOW - 900,
+               gpu_ids=[0], gpu_idle_since=NOW - seconds, gpu_idle_held=2 * GiB, notices_read_to=NOW - 900,
                )  # fmt: skip
     row["title"] = "Train the reward model on the second set of preference pairs"
     snap = {"now": NOW, "jobs": [row], "capacity": {"cpus": list(range(24)), "mem": 32 * GiB,
             "gpus": [{"index": 0, "uuid": "GPU-0", "name": "Fake GPU", "vram": 8 * GiB}]}}  # fmt: skip
     (line,) = [l for l in lines_of(snap, width=width) if "GPU idle" in l]
-    assert f"▱  GPU idle 12m, read to {clock(NOW - 900, NOW)}" in line or f"▰  GPU idle 12m, read to {clock(NOW - 900, NOW)}" in line
+    assert re.search(f"[▰▱]  GPU idle {idle}, notices read to {clock(NOW - 900, NOW)} ", line)
     assert len(line) == width

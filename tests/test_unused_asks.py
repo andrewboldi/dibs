@@ -195,3 +195,26 @@ def test_the_sweep_notice_says_when_an_ask_that_low_was_stopped(make_daemon, tmp
     (told,) = rig.told("s1", "for GPU memory behind")
     assert told.endswith(f"from DIBS_VRAM. Job {4} was stopped for going over a 4G ask.")
     rig.end()
+
+
+def test_a_sweep_of_over_asking_jobs_gives_one_unused_notice_an_hour(make_daemon, tmp_path):
+    # #361: each job of a long sweep that asks for far more than it holds would otherwise send its own notice.
+    rig = Rig(make_daemon, tmp_path)
+    script = tmp_path / "sweep.py"
+    script.write_text(f"import os, time\nwhile not os.path.exists({str(rig.go)!r}): time.sleep(0.02)\n")
+    sweep = [rig.submit([PY, str(script), str(n)], vram=int(2.5 * GiB), session="s1") for n in range(3)]
+    for job_id in sweep:
+        rig.holds(job_id, vram=GiB // 2)
+    rig.submit(vram=2 * GiB, session="s2")
+    rig.after(330)
+    (first,) = rig.told("s1", "has held at most")
+    assert first.startswith(f"Job {sweep[0]} ")
+    rig.after(1800)
+    assert rig.told("s1", "has held at most") == []
+    # An hour on, a job the limit held back is told, as with the overrun notice; each job still only once.
+    later = []
+    for _ in range(4):
+        rig.after(3600)
+        later += rig.told("s1", "has held at most")
+    assert [m.split(" (")[0] for m in later] == [f"Job {i}" for i in sweep[1:]]
+    rig.end()

@@ -716,12 +716,14 @@ def _grid(several: bool, name_w: int = _NAME_W) -> tuple[int, int, int]:
 def _name_width(jobs: list[dict], inner: int, several: bool, now: float) -> int:
     """The name column: as wide as the longest name shown, from _NAME_W up to _NAME_MAX, leaving each
     row _PLAN_MIN for its bar or timeline and its reason (#143), or a running row the room for its bar and what
-    it says of an idle hold (#383)."""
+    it says of an idle hold (#383), for which names get shorter than _NAME_W, down to _ID_W, if that's enough."""
     longest = max((len(_what(j)) for j in jobs), default=0)
     notes = [_PROGRESS_W + len(_idle_note(j, idle, now)) for j in jobs
              if j["state"] == "running" and (idle := _idle_now(j, now))]  # fmt: skip
-    room = inner - _grid(several, 0)[2] - max([_PLAN_MIN, *notes])
-    return max(_NAME_W, min(longest, _NAME_MAX, room))
+    free = inner - _grid(several, 0)[2]
+    width = max(_NAME_W, min(longest, _NAME_MAX, free - max([_PLAN_MIN, *notes])))
+    fits = free - max(notes, default=free)
+    return fits if _ID_W <= fits < width else width
 
 
 def _short_reason(job: dict) -> str:
@@ -767,7 +769,7 @@ def _idle_note(job: dict, idle: float, now: float) -> str:
     if "notices_read_to" not in job:  # an older daemon
         return note
     read = job["notices_read_to"]
-    return note + (f", read to {clock(read, now)}" if read else ", read nothing")
+    return note + (f", notices read to {clock(read, now)}" if read else ", no notices read")
 
 
 def _reserved(job: dict) -> int:

@@ -2010,8 +2010,7 @@ class Daemon:
                         and sum(free >= current.need_vram[w.id][g] for g, free in after.items()) >= w.request.gpus
                         and w.id not in shared.get(job.id, ())]  # said already, with a better ask (#413)  # fmt: skip
                 if fits:
-                    job.unused_vram_told = True
-                    self._say_unused(job, fits, "GPU memory", asked.vram, job.peak_vram, "vram", suggest_size(job.peak_vram),
+                    self._say_unused(job, "unused_vram_told", fits, "GPU memory", asked.vram, job.peak_vram, "vram", suggest_size(job.peak_vram),
                                      "A job that needs the GPU to itself, such as a timing run, can keep its ask.", now)  # fmt: skip
             # What it holds in swap counts, as its --mem holds that too (#257).
             held = None if job.peak_mem is None else job.peak_mem + (job.peak_swap or 0)
@@ -2020,8 +2019,7 @@ class Daemon:
                 fits = [w.id for w, p in waiting
                         if freed and "RAM" in p.lacks and current.free_mem + freed >= w.request.mem]  # fmt: skip
                 if fits:
-                    job.unused_ram_told = True
-                    self._say_unused(job, fits, "RAM", asked.mem, held, "mem", suggest_mem(held),
+                    self._say_unused(job, "unused_ram_told", fits, "RAM", asked.mem, held, "mem", suggest_mem(held),
                                      "A job that needs more later in its run can keep its ask.", now)  # fmt: skip
 
     def _tell_shared(self, current: Plan, running: list[Job], waiting: list, now: float) -> dict[int, set[int]]:
@@ -2098,10 +2096,18 @@ class Daemon:
             self._event("advice", {"session": session, "job": first.id, "message": message}, now)
         return covered
 
-    def _say_unused(self, job: Job, waiting: list[int], what: str, asked: int, held: int, flag: str, ask: int,
+    def _say_unused(self, job: Job, told: str, waiting: list[int], what: str, asked: int, held: int, flag: str, ask: int,
                     keep: str, now: float) -> None:  # fmt: skip
+        """At most once an hour per script and resource, as the overrun notice, so a sweep gives one message: a job
+        that limit holds back isn't marked `told`, and a later look tells it if it still keeps others waiting."""
+        if ask < asked:  # else, rounded up, it's what the job asked: nothing to suggest
+            key = f"advised:{job.session}:{told}:{script_of(job.argv) or ' '.join(job.argv)}"
+            if now - float(self.store.get_meta(key) or -math.inf) < ADVISE_EVERY:
+                return
+            self.store.set_meta(key, repr(now))
+        setattr(job, told, True)
         self.store.update_job(job)
-        if ask >= asked:  # rounded up, it's what the job asked: nothing to suggest
+        if ask >= asked:
             return
         message = (f"Job {job.id} ({job.title or job.name}) asked for {format_size(asked)} of {what} and has held at most "
                    f"{format_size_against(held, asked)} of it, while {_job_list(waiting)} "
