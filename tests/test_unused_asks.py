@@ -1,10 +1,13 @@
 """Telling a session when what its jobs ask for and don't use keeps others waiting (#361, #413)."""
 
+import pytest
 from conftest import FakeBackend, capacity, run_until
+from test_advice import _runs
 from test_daemon import PY, finished, job, submit
 
 from dibs.gpu import GpuProcess
 from dibs.machine import Config
+from dibs.model import State
 from dibs.units import GiB
 
 
@@ -110,4 +113,85 @@ def test_no_notice_when_what_the_job_leaves_wouldnt_cover_the_waiting_job(make_d
     rig.submit(vram=6 * GiB, session="s2")  # 5G would be free
     rig.after(600)
     assert rig.told("s1", "has held at most") == []
+    rig.end()
+
+
+def _sweep(rig, peaks=(1.1, 2.1, 1.0), ask=int(4.5 * GiB)):
+    """A script of s1's whose earlier runs finished holding `peaks` (in G) of the `ask` they got: submit(n) submits
+    its nth run now."""
+    script = rig.tmp_path / "train.py"
+    script.write_text(f"import os, time\nwhile not os.path.exists({str(rig.go)!r}): time.sleep(0.02)\n")
+    for i, peak in enumerate(peaks):
+        _runs(rig.d, rig.tmp_path, script, 1, request={"gpus": 1, "vram": ask}, peak_vram=int(peak * GiB),
+              args=[f"old{i}"], start=990_000.0 + i * 1000)  # fmt: skip
+    return lambda n, **kw: rig.submit([PY, str(script), str(n)], **{"vram": ask, "session": "s1", **kw})
+
+
+def test_a_sessions_jobs_waiting_behind_its_own_on_asks_far_above_what_runs_held_are_told_once(make_daemon, tmp_path):
+    # #413: on 12-17 four 4.5G jobs of one session ran one at a time on the 8G card, peaking at 1.1, 2.1, 1.0 and 0.3G.
+    rig = Rig(make_daemon, tmp_path)
+    run = _sweep(rig)
+    first, *rest = [run(n) for n in range(4)]
+    rig.holds(first, vram=int(0.3 * GiB))
+    rig.after(30)
+    assert rig.told("s1", "for GPU memory behind") == [
+        f"Jobs {rest[0]}-{rest[-1]} wait for GPU memory behind your job {first}: each asks for 4.5G, and the last 3 "
+        "runs of train.py held at most 2.1G. Asks of 3G would let two run at once, unless your jobs size their work "
+        "from DIBS_VRAM."
+    ]
+    # 5 minutes on, the running job holds far under its ask, but only its own session's jobs wait: told once.
+    rig.after(600)
+    assert rig.told("s1", "GPU memory") == []
+    rig.end()
+
+
+def test_the_running_jobs_own_notice_still_names_another_sessions_waiting_job(make_daemon, tmp_path):
+    # #413, #361: what the sweep's notice covers isn't said twice; a job of another session isn't covered by it.
+    rig = Rig(make_daemon, tmp_path)
+    run = _sweep(rig)
+    first, second = run(0), run(1)
+    other = rig.submit(vram=5 * GiB, session="s2")
+    rig.holds(first, vram=int(0.3 * GiB))
+    rig.after(330)
+    sweep, own = rig.told("s1", "GPU memory")
+    assert sweep.startswith(f"Job {second} waits for GPU memory behind your job {first}: it asks for 4.5G, ")
+    assert f"while job {other} waits for GPU memory that the rest would cover" in own
+    rig.end()
+
+
+@pytest.mark.parametrize("peaks", [(3.8, 4.2, 4.0), (1.1, 2.1)])
+def test_no_sweep_notice_when_the_runs_held_near_their_asks_or_are_too_few(make_daemon, tmp_path, peaks):
+    rig = Rig(make_daemon, tmp_path)
+    run = _sweep(rig, peaks=peaks)
+    first = run(0)
+    run(1), run(2)
+    rig.holds(first, vram=int(0.3 * GiB))
+    rig.after(30)
+    assert rig.told("s1", "for GPU memory behind") == []
+    rig.end()
+
+
+def test_no_sweep_notice_when_another_sessions_job_keeps_them_waiting(make_daemon, tmp_path):
+    rig = Rig(make_daemon, tmp_path)
+    run = _sweep(rig)
+    mine = rig.submit(vram=1 * GiB, session="s1")
+    rig.submit(vram=6 * GiB, session="s2")
+    run(0), run(1)
+    rig.holds(mine, vram=int(0.3 * GiB))
+    rig.after(30)
+    assert rig.told("s1", "for GPU memory behind") == []
+    rig.end()
+
+
+def test_the_sweep_notice_says_when_an_ask_that_low_was_stopped(make_daemon, tmp_path):
+    rig = Rig(make_daemon, tmp_path)
+    run = _sweep(rig)
+    _runs(rig.d, rig.tmp_path, rig.tmp_path / "train.py", 1, request={"gpus": 1, "vram": 4 * GiB}, peak_vram=int(4.2 * GiB),
+          state=State.FAILED, reason="stopped: used 4.2G VRAM on GPU 0, reserved 4G", args=["big"], start=980_000.0)  # fmt: skip
+    first = run(0)
+    run(1)
+    rig.holds(first, vram=int(0.3 * GiB))
+    rig.after(30)
+    (told,) = rig.told("s1", "for GPU memory behind")
+    assert told.endswith(f"from DIBS_VRAM. Job {4} was stopped for going over a 4G ask.")
     rig.end()

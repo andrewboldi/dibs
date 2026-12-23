@@ -1995,6 +1995,7 @@ class Daemon:
         waiting = [(j, p) for j in queued if (p := current.predictions.get(j.id)) and p.lacks]
         if not waiting:
             return
+        shared = self._tell_shared(current, running, waiting, now)
         for job in running:
             if job.started is None or now - job.started - self._asleep(job) < UNUSED_AFTER:
                 continue
@@ -2006,7 +2007,8 @@ class Daemon:
                 freed = max(0, min(counted.vram, asked.vram) - job.peak_vram)
                 after = {g: free + (freed if g in job.gpu_ids else 0) for g, free in current.free_vram.items()}
                 fits = [w.id for w, p in waiting if freed and {"VRAM", "GPUs"} & set(p.lacks)
-                        and sum(free >= current.need_vram[w.id][g] for g, free in after.items()) >= w.request.gpus]  # fmt: skip
+                        and sum(free >= current.need_vram[w.id][g] for g, free in after.items()) >= w.request.gpus
+                        and w.id not in shared.get(job.id, ())]  # said already, with a better ask (#413)  # fmt: skip
                 if fits:
                     job.unused_vram_told = True
                     self._say_unused(job, fits, "GPU memory", asked.vram, job.peak_vram, "vram", suggest_size(job.peak_vram),
@@ -2021,6 +2023,80 @@ class Daemon:
                     job.unused_ram_told = True
                     self._say_unused(job, fits, "RAM", asked.mem, held, "mem", suggest_mem(held),
                                      "A job that needs more later in its run can keep its ask.", now)  # fmt: skip
+
+    def _tell_shared(self, current: Plan, running: list[Job], waiting: list, now: float) -> dict[int, set[int]]:
+        """Tell a session whose jobs of one script wait for GPU memory behind its own running jobs, on asks far above
+        what the script's runs held, what ask would let two run at once (#413): four 4.5G jobs that held 2.1G at most
+        ran one at a time on an 8G card. At most once an hour per script. Returns, for each running job they wait
+        behind, the waiting jobs this covers, whether or not it was told again now."""
+        def kind(j: Job) -> str:
+            return script_of(j.argv) or " ".join(j.argv)
+
+        groups: dict[tuple[str, str, str], list[Job]] = {}
+        for job, p in waiting:
+            if job.request.gpus == 1 and "VRAM" in p.lacks:
+                groups.setdefault((job.session, job.cwd, kind(job)), []).append(job)
+        covered: dict[int, set[int]] = {}
+        for (session, cwd, script), jobs in groups.items():
+            for card in self.capacity.gpus:
+                behind = [r for r in running if r.session == session and r.request.gpus and card.index in r.gpu_ids]
+                # Behind its own: with those gone there'd be room.
+                room = current.free_vram[card.index] + sum(current.counted[r.id].vram for r in behind)
+                blocked = [j for j in jobs if behind and j.request.vram <= room]
+                if blocked:
+                    break
+            else:
+                continue
+            alike = [r for r in behind if r.request.gpus == 1 and (r.cwd, kind(r)) == (cwd, script)]
+            pair = sorted((j.request for j in blocked + alike), key=lambda r: r.vram)[:2]
+            # Two can't share the card today, and nothing but GPU memory would keep them from it.
+            if (len(pair) < 2 or sum(r.vram for r in pair) <= card.vram
+                    or sum(r.cpus for r in pair) > len(self.capacity.cpus) or sum(r.mem for r in pair) > self.capacity.mem):  # fmt: skip
+                continue
+            first = blocked[0]
+            here = (self.store.earlier_runs_of_script(cwd, script_of(first.argv), limit=1) if script_of(first.argv)
+                    else self.store.earlier_runs(cwd, first.argv, limit=1))  # fmt: skip
+
+            def newest(keep, limit: int) -> list[Job]:
+                if not here:  # a fresh copy of the code (#229)
+                    return self._in_other_folders(session, first.argv, first.script_hash, now, keep, limit)
+                if script_of(first.argv):
+                    return self.store.earlier_runs_of_script(cwd, script_of(first.argv), limit=limit, keep=keep)
+                return self.store.earlier_runs(cwd, first.argv, limit=limit, keep=keep)
+
+            runs = newest(lambda r: r.state == State.DONE and r.request.gpus and r.peak_vram is not None, ADVISE_RUNS)
+            if len(runs) < OVER_ASK_RUNS:
+                continue
+            ran = max(r.peak_vram for r in runs)
+            so_far = max((r.peak_vram or 0 for r in alike), default=0)
+            peak = max(ran, so_far)
+            ask = suggest_size(peak)
+            if not peak or 2 * ask > card.vram or ask >= min(j.request.vram for j in blocked):
+                continue
+            ids = [j.id for j in blocked]
+            for r in behind:
+                covered.setdefault(r.id, set()).update(ids)
+            key = f"advised:{session}:share:{script}"
+            if now - float(self.store.get_meta(key) or -math.inf) < ADVISE_EVERY:
+                continue
+            self.store.set_meta(key, repr(now))
+            asks = sorted({j.request.vram for j in blocked})
+            each = ("it asks for" if len(ids) == 1 else "each asks for" if len(asks) == 1 else "they ask for") + " "
+            each += " to ".join(format_size(a) for a in ([asks[0], asks[-1]] if len(asks) > 1 else asks))
+            name = script_name(first.argv) or os.path.basename(first.argv[0])
+            of = f"the last {len(runs)} runs of {name}" + ("" if here else elsewhere_runs([r.id for r in runs]))
+            if so_far > ran:
+                of += f", and {_job_list([r.id for r in alike])} so far,"
+            message = (f"{_job_list(ids).capitalize()} {'waits' if len(ids) == 1 else 'wait'} for GPU memory behind your "
+                       f"{_job_list([r.id for r in behind])}: {each}, and {of} held at most {format_size(peak)}. Asks of "
+                       f"{format_size(ask)} would let two run at once, unless your jobs size their work from DIBS_VRAM.")  # fmt: skip
+            # An ask that low may have been tried: say so.
+            stopped = newest(lambda r: r.request.gpus and r.request.vram >= ask and (r.reason or "").startswith(VRAM_STOP), 1)
+            if stopped:
+                message += (f" Job {stopped[0].id} was stopped for going over a {format_size(stopped[0].request.vram)} "
+                            "ask.")  # fmt: skip
+            self._event("advice", {"session": session, "job": first.id, "message": message}, now)
+        return covered
 
     def _say_unused(self, job: Job, waiting: list[int], what: str, asked: int, held: int, flag: str, ask: int,
                     keep: str, now: float) -> None:  # fmt: skip
