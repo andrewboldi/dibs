@@ -172,6 +172,50 @@ def lined_at(job: "Job") -> float:
     return job.lined if job.lined is not None else job.submitted
 
 
+BALANCE_MAX = 3600.0  # seconds: how far a session's run times move its waiting jobs in line, each way (#385)
+
+
+@dataclass(frozen=True)
+class Balance:
+    """How a session's jobs of the past day ran against their estimates (#385), in seconds."""
+
+    over: float = 0.0  # how long they ran past their estimates
+    under: float = 0.0  # what those that finished well gave back
+
+    @property
+    def seconds(self) -> float:
+        """How much later the session's waiting jobs go in line (less than 0: earlier)."""
+        return max(-BALANCE_MAX, min(BALANCE_MAX, self.over - self.under))
+
+
+def run_balance(runs: Iterable[tuple[float, float, bool]]) -> Balance:
+    """The balance of a session's jobs, each as (how long it ran awake, its estimate, whether it finished
+    well). Every job counts its time past its estimate. One that finished well gives back the time it
+    ended early, but no more than it ran, so one that exits at once on a long estimate earns next to
+    nothing."""
+    over = under = 0.0
+    for ran, estimate, well in runs:
+        over += max(0.0, ran - estimate)
+        if well:
+            under += max(0.0, min(estimate - ran, ran))
+    return Balance(over, under)
+
+
+def balanced_places(
+    jobs: Iterable["Job"], seconds: float, place: Callable[["Job"], float] = lambda j: j.tag
+) -> dict[int, float]:
+    """Where a session's waiting jobs stand once its balance moves their places (#385). None goes ahead
+    of its own submit, so credit passes no job that had already come due, and they keep the order their
+    places put them in."""
+    if not seconds:
+        return {j.id: place(j) for j in jobs}
+    places: dict[int, float] = {}
+    ahead = -math.inf
+    for j in sorted(jobs, key=lambda j: (place(j), lined_at(j), j.id)):
+        ahead = places[j.id] = max(ahead, lined_at(j), place(j) + seconds)
+    return places
+
+
 def folder_places(jobs: Iterable["Job"], place_of: Callable[[str], str], offsets: Mapping[str, float]) -> dict[int, tuple[float, float]]:
     """Each waiting job's place among its session's folders, with and without its priority (#226): a coding
     agent's subagents share their session's id, so its folders take turns at the session's places.

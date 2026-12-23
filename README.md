@@ -39,7 +39,8 @@ Code, Codex, opencode, pi and Gemini CLI how to use it.
   a note in its output saying how to resubmit it.
 - **Short jobs first, never killed at the estimate.** The estimate only orders the queue: a
   one-minute job goes ahead of a ten-minute one, nobody waits forever, and nothing is stopped for
-  running long.
+  running long. A session whose jobs run past their estimates waits a little longer, and one whose
+  jobs finish under them a little less.
 - **Priority with a price.** `--priority 10` gets a job ahead now; the agent's next job pays the
   time back, so always picking 10 gains nothing after the first job.
 - **The rest of the machine counts.** RAM that browsers, editors and the agents themselves use isn't

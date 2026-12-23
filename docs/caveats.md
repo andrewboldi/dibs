@@ -32,8 +32,8 @@ What dibs doesn't do, or does only partly. Each item says what happens and what 
   job that only prints such text and then fails for another reason is taken for one. Reserve the peak
   plus some headroom. `dibs submit` shows what earlier runs of the same command used.
 - **Estimates only order the queue.** Nothing stops a job for running past its estimate, so
-  predictions are only as good as the estimates. An agent that underestimates on purpose would get
-  ahead of honest ones. In practice agents overestimate: over the first two hours of real use, jobs
+  predictions are only as good as the estimates. An agent that underestimates on purpose gets ahead
+  of honest ones until its jobs run long: then its waiting jobs go later, by at most an hour. In practice agents overestimate: over the first two hours of real use, jobs
   took a median 0.45 of their estimates.
 - **A session's first job can use priority for free.** The time a high-priority job saves is paid
   back by its session's next job, so a session that submits only one job never pays.

@@ -6,7 +6,7 @@ import shlex
 import time
 import unicodedata
 
-from dibs.model import GPU_IDLE_AFTER, SHOWS_AFTER, elsewhere, script_name, script_of
+from dibs.model import BALANCE_MAX, GPU_IDLE_AFTER, SHOWS_AFTER, elsewhere, script_name, script_of
 from dibs.units import format_duration, format_size
 
 _COLORS = {"running": "32", "queued": "33", "failed": "31", "done": "2", "cancelled": "2"}
@@ -180,6 +180,23 @@ def _waits_outside(job: dict) -> bool:
     return "outside dibs" in job.get("waiting_for", "")
 
 
+def _placed(placed: dict) -> str:
+    """Why a waiting job stands later or earlier in line than its own estimate would put it (#385), after
+    the word "placed". The times are all of the past day's; the move is at most BALANCE_MAX."""
+    later, over, under = placed["later"], placed["over"], placed["under"]
+    moved = f"{format_duration(abs(later))} {'later' if later > 0 else 'earlier'}: "
+    ran, finished = f"ran {format_duration(over)} past their estimates", f"finished {format_duration(under)} under"
+    if over >= 60 and under >= 60:
+        why = f"in the last day your session's jobs {ran} and {finished} them"
+    elif later > 0:
+        why = f"your session's jobs {ran} in the last day"
+    else:
+        why = f"your session's jobs {finished} their estimates in the last day"
+    if abs(over - under) >= BALANCE_MAX + 60:
+        why += f" (at most {format_duration(BALANCE_MAX)} counts)"
+    return moved + why
+
+
 def render_submit(job: dict, now: float) -> str:
     name, job_id = f"Job {job['id']} ({job['name']})", job["id"]
     if job["state"] == "running":
@@ -200,6 +217,8 @@ def render_submit(job: dict, now: float) -> str:
         )
         if job.get("waiting_for"):
             head += f"\n  Waiting: {job['waiting_for']}"
+        if job.get("placed"):  # #385
+            head += f"\n  Placed {_placed(job['placed'])}."
     else:
         return finished_line(job)
     ask = "" if job.get("title") else (  # #259
@@ -374,6 +393,8 @@ def render_show(job: dict, now: float) -> str:
                 )
             if job.get("waiting_for"):
                 rows.append(("waiting", job["waiting_for"]))
+        if job.get("placed"):  # #385
+            rows.append(("placed", _placed(job["placed"])))
     elif state == "running":
         got = f"CPUs {cpu_list(job['cpu_ids'])}"
         if job.get("gpu_ids"):

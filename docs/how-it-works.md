@@ -47,6 +47,13 @@ have. A lower priority does the reverse and earns the next job a head start, up 
 hour. Priority moves an agent's own work around but can't take other agents' share, so an agent
 that always picks 10 gains nothing after its first job. What a session owes lapses after a day.
 
+**Run times.** How long a session's jobs really ran moves its place in line too (#385). The time
+its jobs ran past their estimates, running now or ended in the last day, however they ended, less
+the time its jobs that finished well gave back by ending early (never more than a job ran), is its
+balance, up to an hour each way. Every waiting job of the session goes that much later, or earlier,
+but never earlier than its own submit, so credit passes no job that had already come due. Time the
+machine slept doesn't count. `dibs submit` and `dibs show` say how far a job moved and why.
+
 `dibs queue` says why each waiting job waits, e.g. `needs 6 CPUs (2 free), 4G VRAM (3G free)`.
 
 ## What a job gets, and what's enforced

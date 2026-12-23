@@ -223,6 +223,8 @@ What this gives:
   latest *priority-5* place among its session's queued jobs (so a boost isn't passed down the
   line), and `owed` is the time its session's previous job saved (`e * (1 - share)`, credit capped
   at an hour). Its own priority-5 place, `max(s, L) + e`, is kept for the jobs after it.
+- **Run times (added later).** A waiting job's place also moves by its session's balance of run
+  time against estimates, at most an hour each way (resource policies design, section 17).
 - **One session can't crowd out the others.** If a session queues 50 one-minute jobs at once,
   their tags are `s+1, s+2, ..., s+50`; another session's 10-minute job (tag `s+10`) goes after
   the first ten, not after all fifty. Because only *queued* jobs count toward `L`, a session isn't

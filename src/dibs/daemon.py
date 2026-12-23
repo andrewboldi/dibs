@@ -44,12 +44,15 @@ from dibs.model import (
     RequestError,
     State,
     DEFAULT_PRIORITY,
+    Balance,
+    balanced_places,
     compute_tag,
     default_name,
     elsewhere as elsewhere_runs,
     folder_places,
     lined_at,
     next_owed,
+    run_balance,
     job_to_dict,
     resolve_request,
     script_name,
@@ -525,6 +528,8 @@ class Daemon:
         self._disk_waited: dict[int, float] = {}  # disk -> the sample whose repeat drop was left a glance (#388)
         self._disk_at = -math.inf
         self._disk_line: str | None = None  # what every command says while a disk is low
+        self._balances: dict[int, Balance] = {}  # each waiting job's session balance at the last plan (#385)
+        self._moved: dict[int, float] = {}  # and how much later it put the job, in seconds
         self._copy_sizes: dict[int, int] = {}  # job -> bytes of its --snapshot copy
         ensure_dirs(paths)
         self.store = Store(paths.db)
@@ -749,6 +754,31 @@ class Daemon:
         """How long a job that started ran, or has run so far, time asleep left out."""
         return (job.ended or now) - job.started - self._asleep(job)
 
+    def _balance(self, session: str, now: float, running: list[Job]) -> Balance:
+        """How the session's running jobs, and those that ended in the past day, ran against their estimates
+        (#385). Time asleep doesn't count. Worked out afresh each time, so nothing is carried over."""
+        runs = [(ended - started - (asleep or 0.0), estimate, state == State.DONE)
+                for state, started, ended, asleep, estimate in self.store.run_times(session, now - OWED_FOR)
+                if started and ended]  # fmt: skip
+        runs += [(self._ran(j, now), j.request.time, False) for j in running
+                 if j.session == session and j.started is not None]  # fmt: skip
+        return run_balance(runs)
+
+    def _balanced(
+        self, queued: list[Job], running: list[Job], now: float, place: Callable[[Job], float] = lambda j: j.tag
+    ) -> tuple[dict[int, float], dict[int, Balance]]:
+        """Each waiting job's place in line, moved by its session's balance (#385), and that balance."""
+        sessions: dict[str, list[Job]] = {}
+        for j in queued:
+            sessions.setdefault(j.session, []).append(j)
+        places: dict[int, float] = {}
+        balances: dict[int, Balance] = {}
+        for session, own in sessions.items():
+            balance = self._balance(session, now, running)
+            places.update(balanced_places(own, balance.seconds, place))
+            balances.update((j.id, balance) for j in own)
+        return places, balances
+
     def _add_owed(self, session: str, delta: float, now: float) -> None:
         if delta:
             owed = max(-CREDIT_MAX, self._owed(session, now) + delta)
@@ -768,7 +798,7 @@ class Daemon:
             delta += job.owed_carried - min(job.owed_carried, waited)
         if job.owed_left < 0:
             delta += -job.owed_left - min(-job.owed_left, waited)
-        if job.owed_left > 0 and not self._passed_another_session(job):
+        if job.owed_left > 0 and not self._passed_another_session(job, now):
             delta -= job.owed_left
         self._add_owed(job.session, delta, now)
         if job.owed_left > 0 and self._passed_a_sibling(job, now):  # its own folder pays it back (#226)
@@ -787,14 +817,11 @@ class Daemon:
         places = folder_places([*others, job], self._place, self._turn_owed(job.session, now))
         return any(places[j.id][1] < places[job.id][1] for j in others)
 
-    def _passed_another_session(self, job: Job) -> bool:
+    def _passed_another_session(self, job: Job, now: float) -> bool:
         """Whether another session's job is still waiting that, without priorities, would have gone first."""
-        mine = job.plain_tag if job.plain_tag is not None else job.tag
-        return any(
-            (j.plain_tag if j.plain_tag is not None else j.tag) < mine
-            for j in self.store.jobs([State.QUEUED])
-            if j.session != job.session
-        )
+        others = [j for j in self.store.jobs([State.QUEUED]) if j.session != job.session]
+        places, _ = self._balanced([*others, job], self.store.jobs([State.RUNNING]), now, _plain)
+        return any((places[j.id], _plain(j)) < (places[job.id], _plain(job)) for j in others)
 
     def _momentum(self, now: float) -> dict | None:
         """The current momentum grant, if one hasn't run out (#94)."""
@@ -1212,6 +1239,7 @@ class Daemon:
         # machine its reserve (#255); one that fits in RAM nobody reserved starts as before.
         bet = sum(_limit(j) - planned[j.id] for j in running) if borrowing else 0
         capacity = replace(self.capacity, mem=self.capacity.mem - min(self.config.ram_reserve, bet))
+        places, self._balances = self._balanced(queued, running, now)
         current = plan(
             capacity,
             # A job's estimate is of its running time, so the time the machine slept moves its start on.
@@ -1225,15 +1253,16 @@ class Daemon:
              for j in running],
             # A job that asks for less GPU memory than its command's earlier runs held is planned at what
             # they held: nothing holds a job that renders to its reservation (#173, #183).
-            [Queued(j.id, replace(j.request, vram=j.history_vram), j.tag, j.submitted, asked_vram=j.request.vram,
+            [Queued(j.id, replace(j.request, vram=j.history_vram), places[j.id], j.submitted, asked_vram=j.request.vram, line=j.tag,
                     held_by=(j.history_vram_elsewhere, script_name(j.argv)) if j.history_vram_elsewhere else None)
              if j.history_vram and j.request.gpus and j.history_vram > j.request.vram
-             else Queued(j.id, j.request, j.tag, j.submitted) for j in queued if not (self._on_hold(j, hold) or j.id in disk_held)],
+             else Queued(j.id, j.request, places[j.id], j.submitted, line=j.tag) for j in queued if not (self._on_hold(j, hold) or j.id in disk_held)],
             now,
             outside_mem=outside_mem,
             outside_top=(lambda h: (h[0]["name"], h[0]["ram"]) if h else None)(self._ram_holders(now)[0]),
             outside_vram=self._planned_outside_vram(),
         )
+        self._moved = {j.id: places[j.id] - j.tag for j in queued}
         return current, running, queued
 
     def _ram_holders(self, now: float) -> tuple[list[dict], int | None]:
@@ -3453,6 +3482,11 @@ class Daemon:
                 behind=p.behind if p else None,
                 after=dict(zip(("id", "over", "estimate"), p.after)) if p and p.after else None,
             )
+            # What its session's run times did to its place (#385), once that's a minute or more.
+            later = self._moved.get(job.id, 0.0)
+            if abs(later) >= 60:
+                balance = self._balances[job.id]
+                view["placed"] = {"later": later, "over": balance.over, "under": balance.under}
             kept = self._planned_outside_vram()
             big = [g.index for g in self.capacity.gpus if g.vram >= job.request.vram]
             if big:  # the card "all" would take, as the planner names it
