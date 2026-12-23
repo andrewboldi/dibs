@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from dibs import procs
 from dibs.agents import AGENTS, PANE_SCOPES
 from dibs.gpu import GpuProcess
+from dibs.model import script_of
 from dibs.units import format_size, suggest_size
 
 WHY = {
@@ -393,6 +394,59 @@ def _program_of(pid: int, pane: Collection[int]) -> int | None:
     return path[-2] if len(path) > 1 and _is_shell(path[-1]) else path[-1]
 
 
+def _pane_session(pid: int, pids: Sequence[int]) -> str | None:
+    """The agent's session, from a process of the pane that carries it (its tool commands do), else
+    the terminal's of `pid`."""
+    return next((s for p in [pid, *pids] if (s := (procs.environ(p) or {}).get("DIBS_SESSION")
+                 or (procs.environ(p) or {}).get("CLAUDE_CODE_SESSION_ID"))), None) or _session_of(pid, {})  # fmt: skip
+
+
+def pane_writes(
+    cgroup_path: str, before: dict[int, int] | None, folders: Sequence[str] = ()
+) -> tuple[dict[int, int], int, dict[str, int]]:
+    """What a terminal's programs wrote to disk since the last look (#417): each process's count now, to
+    give the next look as `before`; the bytes written (0 at the first look); and how much of them each
+    program the agent ran wrote itself. The terminal's total is compared, since a process that ended
+    hands its count to the one that waited for it. Programs in an allowed folder are left out."""
+    pids = procs.cgroup_procs(cgroup_path)
+    counts = {pid: n for pid in pids if (n := procs.written_by(pid)) is not None}
+    if before is None:
+        return counts, 0, {}
+    wrote = max(0, sum(counts.values()) - sum(before.values()))
+    pane, programs = set(pids), {}
+    for pid, count in counts.items():
+        more = count - before.get(pid, 0)
+        if more <= 0:
+            continue
+        if in_allowed_folder(pid, folders):
+            wrote = max(0, wrote - more)
+            continue
+        # A shell's count is mostly what the programs it waited for wrote, not its own.
+        if _is_agent(pid) or _is_shell(pid):
+            continue
+        program = _program_of(pid, pane)
+        if program is None:
+            continue
+        argv = procs.cmdline(program) or [procs.exe_name(program) or ""]
+        script = script_of(argv)
+        name = os.path.basename(script) if script and not script.startswith("-m ") else script or os.path.basename(argv[0])
+        programs[name] = programs.get(name, 0) + more
+    return counts, wrote, programs
+
+
+def disk_notice(cgroup_path: str, program: str | None, wrote: int, lately: str, free: int) -> dict | None:
+    """What to tell the agent whose terminal's programs wrote much of what filled a low disk (#417).
+    Nothing is stopped. None when the terminal is gone."""
+    pids = procs.cgroup_procs(cgroup_path)
+    if not pids:
+        return None
+    named = f" ({program})" if program else ""
+    message = (f"a program in your terminal{named} wrote {format_size(wrote)} {lately}, and the disk "
+               f"has {format_size(free)} free. Every session shares this disk, and agent CLIs crash when it fills: "
+               "move off or delete what you don't need.")  # fmt: skip
+    return {"session": _pane_session(pids[0], pids), "message": message}
+
+
 def heavy_notice(
     cgroup_path: str, cores: float, seconds: float, *, least: float = 0.0, recent: float = math.inf,
     folders: Sequence[str] = (),
@@ -417,9 +471,7 @@ def heavy_notice(
     if programs[pid] < least:  # many small programs, none heavy itself: none to name (#219)
         return None
     argv = procs.cmdline(pid) or [name for name in [procs.exe_name(pid)] if name]
-    # The agent's session, from a process of the pane that carries it (its tool commands do).
-    session = next((s for p in [pid, *pids] if (s := (procs.environ(p) or {}).get("DIBS_SESSION")
-                    or (procs.environ(p) or {}).get("CLAUDE_CODE_SESSION_ID"))), None) or _session_of(pid, {})  # fmt: skip
+    session = _pane_session(pid, pids)
     # The program's own cores and time: the terminal's two-minute average also counts the time before it
     # started, and gave a program told under a minute in half the cores it used (#217). Never more than
     # the whole terminal kept busy (#219).

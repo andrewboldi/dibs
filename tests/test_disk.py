@@ -1,12 +1,15 @@
 """Every dibs command says when a disk the jobs use runs low, and what used it lately (#211)."""
 
 import json
+import os
+import time
 
+import pytest
 from conftest import run_until
 from test_daemon import PY, finished, job, submit
 
 from dibs import snapshot
-from dibs.render import top_screen
+from dibs.render import render_queue, render_show, render_submit, top_screen
 from dibs.model import State
 from dibs.units import GiB, MiB
 
@@ -276,7 +279,7 @@ def test_a_job_writing_so_fast_the_disk_would_fill_before_the_next_look_is_stopp
     _ticks(d, 961, 975, free, lambda t: 7 * GiB - free(t))
     stopped = job(d, j)
     assert stopped.stop_requested == 971.0, (stopped.stop_requested, stopped.stop_reason)
-    assert "it wrote 4G" in stopped.stop_reason and stopped.stop_reason.endswith("the disk had 3G free, falling 2G a second")
+    assert "it wrote 4G" in stopped.stop_reason and stopped.stop_reason.endswith("and the disk fell from 5G to 3G free within a second while it wrote")
     run_until(d, lambda: finished(d, j))
 
 
@@ -302,7 +305,7 @@ def test_a_job_that_keeps_writing_that_fast_is_stopped_a_second_later_with_room_
     _ticks(d, 961, 975, free, lambda t: int(7.5 * GiB) - free(t))
     stopped = job(d, j)
     assert stopped.stop_requested == 972.0, (stopped.stop_requested, stopped.stop_reason)
-    assert stopped.stop_reason.endswith("the disk had 2.7G free, falling 1.6G a second"), stopped.stop_reason
+    assert stopped.stop_reason.endswith("the disk fell from 4.3G to 2.7G free within a second while it wrote"), stopped.stop_reason
     run_until(d, lambda: finished(d, j))
 
 
@@ -315,7 +318,7 @@ def test_a_job_writing_a_gigabyte_a_second_for_seconds_on_end_is_stopped_with_tw
     _ticks(d, 961, 976, free, lambda t: 6 * GiB - free(t))
     stopped = job(d, j)
     assert stopped.stop_requested == 973.0, (stopped.stop_requested, stopped.stop_reason)
-    assert stopped.stop_reason.endswith("the disk had 2G free, falling 1G a second"), stopped.stop_reason
+    assert stopped.stop_reason.endswith("the disk fell from 4G to 2G free within 2 seconds while it wrote"), stopped.stop_reason
     run_until(d, lambda: finished(d, j))
 
 
@@ -326,4 +329,143 @@ def test_what_a_job_wrote_more_than_ten_minutes_ago_doesnt_stop_it(make_daemon, 
               (2200.0, 900 * MiB, {j: int(6.1 * GiB)})])  # fmt: skip
     assert job(d, j).stop_reason is None  # the last 10 minutes' drop came from elsewhere
     d.cancel([j])
+    run_until(d, lambda: finished(d, j))
+
+
+def _disk_has(d, free):
+    d.disk_free = lambda path: free
+
+
+def _end_all(d, *ids):
+    _disk_has(d, 60 * GiB)  # nothing held: each can be cancelled or run
+    for i in ids:
+        if not finished(d, i):
+            d.cancel([i])
+    run_until(d, lambda: all(finished(d, i) for i in ids))
+
+
+def test_a_session_named_for_filling_a_low_disk_starts_no_new_job_until_it_is_over_the_line(make_daemon, tmp_path):
+    # Issue #378: a session was told twice that its solver (job A) was filling a low disk. A test it had
+    # submitted (job B) then started, wrote gigabytes, and A, 80 minutes in, stopped itself for lack of disk.
+    state = {"now": time.time()}
+    d = make_daemon(clock=lambda: state["now"])
+    t = state["now"]
+    a = submit(d, tmp_path, SLEEP, name="solver")
+    _feed(d, [(t - 600, 9 * GiB, {a: 0}), (t - 300, 3 * GiB, {a: 5 * GiB}), (t, int(3.5 * GiB), {a: 6 * GiB})])
+    b = submit(d, tmp_path, SLEEP, name="tests")
+    other = submit(d, tmp_path, SLEEP, session="s2")
+    assert job(d, b).state == State.QUEUED
+    assert job(d, other).state == State.RUNNING  # another session's jobs are unaffected
+    assert job(d, a).state == State.RUNNING  # and the session's running job goes on
+
+    state["now"] = t + 4 * 60
+    why = (f"held: dibs named job {a} (solver) of this session 4 minutes ago as filling the disk, which has 3.5G free. "
+           "This session's jobs start again once it has over 5G free")  # fmt: skip
+    view = d.show(b)["job"]
+    assert f"{why}. It keeps its place." in render_submit(view, state["now"])
+    assert why in render_show(view, state["now"])
+    assert why in render_queue(d.snapshot(), color=False)
+
+    _disk_has(d, int(4.9 * GiB))
+    d.tick()
+    assert job(d, b).state == State.QUEUED
+    _disk_has(d, int(5.1 * GiB))
+    d.schedule()
+    assert job(d, b).state == State.RUNNING
+    _end_all(d, a, b, other)
+
+
+def test_a_job_stopped_for_filling_the_disk_holds_its_sessions_new_jobs(make_daemon, tmp_path):
+    state = {"now": time.time()}
+    d = make_daemon(clock=lambda: state["now"])
+    t = state["now"]
+    a = submit(d, tmp_path, SLEEP, name="bench")
+    _feed(d, [(t - 300, 3 * GiB, {a: 0}), (t, 800 * MiB, {a: int(2.2 * GiB)})])
+    assert job(d, a).stop_requested is not None
+    run_until(d, lambda: finished(d, a))
+    _disk_has(d, 3 * GiB)
+    d._disk_report = lambda jobs: (None, None)  # named by the stop alone
+    b = submit(d, tmp_path, SLEEP)
+    assert job(d, b).state == State.QUEUED
+    state["now"] = t + 29 * 60
+    d.schedule()
+    assert job(d, b).state == State.QUEUED
+    d._watch_disk = lambda now: None
+    state["now"] = t + 31 * 60  # named over 30 minutes ago: it may start, low as the disk is
+    d.schedule()
+    assert job(d, b).state == State.RUNNING
+    del d._watch_disk
+    _end_all(d, b)
+
+
+def test_only_jobs_in_folders_on_the_low_disk_are_held(make_daemon, tmp_path):
+    elsewhere = "/dev"  # a filesystem of its own
+    if os.stat(elsewhere).st_dev == os.stat(tmp_path).st_dev:
+        pytest.skip("one filesystem only")
+    state = {"now": time.time()}
+    d = make_daemon(clock=lambda: state["now"])
+    t = state["now"]
+    a = submit(d, tmp_path, SLEEP, name="bench")
+    _feed(d, [(t - 300, 9 * GiB, {a: 0}), (t, 3 * GiB, {a: 5 * GiB})])
+    here, there = submit(d, tmp_path, SLEEP), submit(d, elsewhere, SLEEP)
+    assert job(d, here).state == State.QUEUED
+    assert job(d, there).state == State.RUNNING
+    _end_all(d, a, here, there)
+
+
+def _scratch(d, tmp_path, free_at, end, files):
+    """A job whose disk reads free_at(t) each second from 961 to end; each scratch file, 1.4G, is counted
+    as written 5 s after it takes its space (files: when each does)."""
+    j = submit(d, tmp_path, SLEEP, name="bench")
+    start = free_at(900)
+    _feed(d, [(900.0, start, {j: 0}), (960.0, start, {j: 0})])
+    _ticks(d, 961, end, free_at, lambda t: int(1.4 * GiB) * sum(t >= f + 5 for f in files))
+    return j
+
+
+@pytest.mark.parametrize("room", [3.7, 3.4])
+def test_a_scratch_file_written_again_after_the_disk_got_it_back_stops_no_job(make_daemon, tmp_path, room):
+    # Issue #388: a test job's runs each wrote a 1.4G scratch file and deleted it, taking free space from
+    # 3.7G to 2.3G and back three times in 4 minutes. The third stopped it, with 4 of its 7 runs done.
+    d = make_daemon()
+    files = (971, 1050, 1130)
+    free = lambda t: int((room - (1.4 if any(f <= t < f + 20 for f in files) else 0)) * GiB)
+    j = _scratch(d, tmp_path, free, 1200, files)
+    assert job(d, j).stop_reason is None and job(d, j).state == State.RUNNING
+    _end(d, j)
+
+
+def test_a_scratch_file_that_lands_over_two_seconds_stops_no_job_either(make_daemon, tmp_path):
+    d = make_daemon()
+    files = (971, 1050)
+    free = lambda t: int((3.4 - sum(0.7 * ((f <= t < f + 20) + (f + 1 <= t < f + 20)) for f in files)) * GiB)
+    j = _scratch(d, tmp_path, free, 1100, files)
+    assert job(d, j).stop_reason is None and job(d, j).state == State.RUNNING
+    _end(d, j)
+
+
+def test_a_drop_that_size_that_the_disk_never_got_back_stops_the_job_as_it_did(make_daemon, tmp_path):
+    # #388's third case: two files reserved at full size within a second, from 3.86G to 2.49G free.
+    d = make_daemon()
+    j = submit(d, tmp_path, SLEEP, name="bench")
+    _feed(d, [(900.0, int(5.4 * GiB), {j: 0}), (960.0, int(3.86 * GiB), {j: int(1.5 * GiB)})])
+    free = lambda t: int(3.86 * GiB) if t < 971 else int(2.49 * GiB)
+    _ticks(d, 961, 975, free, lambda t: int(1.5 * GiB))
+    stopped = job(d, j)
+    assert stopped.stop_requested == 971.0
+    assert stopped.stop_reason.endswith("and the disk fell from 3.9G to 2.5G free within a second while it wrote"), stopped.stop_reason
+    run_until(d, lambda: finished(d, j))
+
+
+def test_a_repeat_drop_that_keeps_falling_is_stopped_at_the_next_glance(make_daemon, tmp_path):
+    d = make_daemon()
+    def free(t):  # a scratch file, deleted; then as big a drop, which goes on
+        if 971 <= t < 991 or t == 1050:
+            return int(2.3 * GiB)
+        return int((3.7 if t < 1050 else 1.1) * GiB)
+
+    j = _scratch(d, tmp_path, free, 1060, (971,))
+    stopped = job(d, j)
+    assert stopped.stop_requested == 1051.0, (stopped.stop_requested, stopped.stop_reason)
+    assert stopped.stop_reason.endswith("the disk fell from 3.7G to 1.1G free within 2 seconds while it wrote"), stopped.stop_reason
     run_until(d, lambda: finished(d, j))
