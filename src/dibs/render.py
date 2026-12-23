@@ -238,8 +238,9 @@ def _when_cell(job: dict, now: float) -> str:
             cell += f"; GPU idle {format_duration(idle)}" + (f", holding {format_size(held)}" if held else "")
         return cell
     if state == "queued":
-        if job.get("held"):  # #342
-            return f"held until {clock(job['held']['until'], now)}"
+        if job.get("held"):  # #342; queue says the user's why once, below the table, a disk's here (#378)
+            until = job["held"]["until"]
+            return f"held until {clock(until, now)}" if until is not None else _held(job, now)
         if job.get("predicted_start") is None:
             said = "waits" if _waits_outside(job) else "can't run here"
             return f"{said}: {job['waiting_for']}"
@@ -298,6 +299,8 @@ def render_hold(hold: dict | None, now: float) -> str:
 
 
 def _held(job: dict, now: float) -> str:
+    if job["held"]["until"] is None:  # #378: until the disk has room, which has no time to give
+        return f"held: {job['held']['why']}"
     return f"held until {clock(job['held']['until'], now)}: {job['held']['why']}"
 
 

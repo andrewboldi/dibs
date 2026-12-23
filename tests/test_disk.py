@@ -1,12 +1,15 @@
 """Every dibs command says when a disk the jobs use runs low, and what used it lately (#211)."""
 
 import json
+import os
+import time
 
+import pytest
 from conftest import run_until
 from test_daemon import PY, finished, job, submit
 
 from dibs import snapshot
-from dibs.render import top_screen
+from dibs.render import render_queue, render_show, render_submit, top_screen
 from dibs.model import State
 from dibs.units import GiB, MiB
 
@@ -327,3 +330,84 @@ def test_what_a_job_wrote_more_than_ten_minutes_ago_doesnt_stop_it(make_daemon, 
     assert job(d, j).stop_reason is None  # the last 10 minutes' drop came from elsewhere
     d.cancel([j])
     run_until(d, lambda: finished(d, j))
+
+
+def _disk_has(d, free):
+    d.disk_free = lambda path: free
+
+
+def _end_all(d, *ids):
+    _disk_has(d, 60 * GiB)  # nothing held: each can be cancelled or run
+    for i in ids:
+        if not finished(d, i):
+            d.cancel([i])
+    run_until(d, lambda: all(finished(d, i) for i in ids))
+
+
+def test_a_session_named_for_filling_a_low_disk_starts_no_new_job_until_it_is_over_the_line(make_daemon, tmp_path):
+    # Issue #378: a session was told twice that its solver (job A) was filling a low disk. A test it had
+    # submitted (job B) then started, wrote gigabytes, and A, 80 minutes in, stopped itself for lack of disk.
+    state = {"now": time.time()}
+    d = make_daemon(clock=lambda: state["now"])
+    t = state["now"]
+    a = submit(d, tmp_path, SLEEP, name="solver")
+    _feed(d, [(t - 600, 9 * GiB, {a: 0}), (t - 300, 3 * GiB, {a: 5 * GiB}), (t, int(3.5 * GiB), {a: 6 * GiB})])
+    b = submit(d, tmp_path, SLEEP, name="tests")
+    other = submit(d, tmp_path, SLEEP, session="s2")
+    assert job(d, b).state == State.QUEUED
+    assert job(d, other).state == State.RUNNING  # another session's jobs are unaffected
+    assert job(d, a).state == State.RUNNING  # and the session's running job goes on
+
+    state["now"] = t + 4 * 60
+    why = (f"held: dibs named job {a} (solver) of this session 4 minutes ago as filling the disk, which has 3.5G free. "
+           "This session's jobs start again once it has over 5G free")  # fmt: skip
+    view = d.show(b)["job"]
+    assert f"{why}. It keeps its place." in render_submit(view, state["now"])
+    assert why in render_show(view, state["now"])
+    assert why in render_queue(d.snapshot(), color=False)
+
+    _disk_has(d, int(4.9 * GiB))
+    d.tick()
+    assert job(d, b).state == State.QUEUED
+    _disk_has(d, int(5.1 * GiB))
+    d.schedule()
+    assert job(d, b).state == State.RUNNING
+    _end_all(d, a, b, other)
+
+
+def test_a_job_stopped_for_filling_the_disk_holds_its_sessions_new_jobs(make_daemon, tmp_path):
+    state = {"now": time.time()}
+    d = make_daemon(clock=lambda: state["now"])
+    t = state["now"]
+    a = submit(d, tmp_path, SLEEP, name="bench")
+    _feed(d, [(t - 300, 3 * GiB, {a: 0}), (t, 800 * MiB, {a: int(2.2 * GiB)})])
+    assert job(d, a).stop_requested is not None
+    run_until(d, lambda: finished(d, a))
+    _disk_has(d, 3 * GiB)
+    d._disk_report = lambda jobs: (None, None)  # named by the stop alone
+    b = submit(d, tmp_path, SLEEP)
+    assert job(d, b).state == State.QUEUED
+    state["now"] = t + 29 * 60
+    d.schedule()
+    assert job(d, b).state == State.QUEUED
+    d._watch_disk = lambda now: None
+    state["now"] = t + 31 * 60  # named over 30 minutes ago: it may start, low as the disk is
+    d.schedule()
+    assert job(d, b).state == State.RUNNING
+    del d._watch_disk
+    _end_all(d, b)
+
+
+def test_only_jobs_in_folders_on_the_low_disk_are_held(make_daemon, tmp_path):
+    elsewhere = "/dev"  # a filesystem of its own
+    if os.stat(elsewhere).st_dev == os.stat(tmp_path).st_dev:
+        pytest.skip("one filesystem only")
+    state = {"now": time.time()}
+    d = make_daemon(clock=lambda: state["now"])
+    t = state["now"]
+    a = submit(d, tmp_path, SLEEP, name="bench")
+    _feed(d, [(t - 300, 9 * GiB, {a: 0}), (t, 3 * GiB, {a: 5 * GiB})])
+    here, there = submit(d, tmp_path, SLEEP), submit(d, elsewhere, SLEEP)
+    assert job(d, here).state == State.QUEUED
+    assert job(d, there).state == State.RUNNING
+    _end_all(d, a, here, there)

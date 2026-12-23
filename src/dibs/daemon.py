@@ -92,6 +92,7 @@ DISK_STOP_FREE = GiB  # bytes: under this much free, the job that wrote most of 
 DISK_STOP_WINDOW = 600.0  # seconds: the drop, and what each job wrote, that a stop looks at
 DISK_STOP_AHEAD = 3.0  # seconds: a disk that would be full this soon, at the rate it fell over the last 2 s, stops its writer too (#315)
 DISK_STOP_NEXT = 2.0  # seconds: or this soon at the rate of the last second alone, too fast to watch for another (#362)
+DISK_HOLD_FOR = 1800.0  # seconds: a session whose job was named for filling a low disk starts no new job on it (#378)
 PRESSURE_LIMIT = 10.0  # percent (PSI some avg10): above it, no job starts on borrowed RAM
 EVICT_PRESSURE = procs.SHORT_PRESSURE  # percent: memory pressure this high for EVICT_AFTER stops a borrower (#114)
 EVICT_AFTER = 10.0  # seconds
@@ -1163,6 +1164,7 @@ class Daemon:
         running = self.store.jobs([State.RUNNING])
         queued = self.store.jobs([State.QUEUED])
         hold = self._hold(now)  # held jobs aren't planned: they neither start nor hold back the rest (#342)
+        disk_held = self._disk_holds(queued, now)  # nor those of a session filling a low disk (#378)
         borrowing = self._borrowing()
         outside_mem = self._shown_outside_mem = self._outside_mem(now, running)  # dibs top draws it (#120)
         planned = {j.id: self._planned_mem(j, now) for j in running} if borrowing else {}
@@ -1186,7 +1188,7 @@ class Daemon:
             [Queued(j.id, replace(j.request, vram=j.history_vram), j.tag, j.submitted, asked_vram=j.request.vram,
                     held_by=(j.history_vram_elsewhere, script_name(j.argv)) if j.history_vram_elsewhere else None)
              if j.history_vram and j.request.gpus and j.history_vram > j.request.vram
-             else Queued(j.id, j.request, j.tag, j.submitted) for j in queued if not self._on_hold(j, hold)],
+             else Queued(j.id, j.request, j.tag, j.submitted) for j in queued if not (self._on_hold(j, hold) or j.id in disk_held)],
             now,
             outside_mem=outside_mem,
             outside_top=(lambda h: (h[0]["name"], h[0]["ram"]) if h else None)(self._ram_holders(now)[0]),
@@ -2607,8 +2609,45 @@ class Daemon:
                 job.stop_reason += f", falling {format_size(round(max(last, lately)))} a second"
             job.stop_requested = now
             self.store.update_job(job)
+            self._name_writer(job, dev, now)
             log.info("job %d %s", job.id, job.stop_reason)
             self._push_stop(job, now)
+
+    def _named_writers(self, now: float) -> dict[str, dict]:
+        """The sessions whose job dibs named as a disk's writer in the last DISK_HOLD_FOR, by session."""
+        named = json.loads(self.store.get_meta("disk_named") or "{}")
+        return {session: n for session, n in named.items() if now - n["time"] < DISK_HOLD_FOR}
+
+    def _name_writer(self, job: Job, dev: int, now: float) -> None:
+        """Note that a disk notice or a disk stop named this job as the writer on disk `dev` (#378). Kept in
+        the store, so a restart doesn't start what was held."""
+        named = self._named_writers(now)
+        named[job.session] = {"job": job.id, "name": job.name, "dev": dev, "time": now}
+        self.store.set_meta("disk_named", json.dumps(named))
+
+    def _disk_holds(self, queued: list[Job], now: float) -> dict[int, str]:
+        """The queued jobs that don't start, and why (#378): their session's job was named as filling the
+        disk their folder is on, and that disk is still under DISK_LOW. A session once filled a low disk
+        with a second job, and its first, 80 minutes in, stopped itself for lack of disk."""
+        named = self._named_writers(now)
+        held = {}
+        for job in queued:
+            if not (n := named.get(job.session)):
+                continue
+            try:
+                if os.stat(job.cwd).st_dev != n["dev"]:
+                    continue
+            except OSError:
+                continue
+            free = self.disk_free(job.cwd)
+            if free is None or free >= DISK_LOW:
+                continue
+            minutes = int((now - n["time"]) // 60)
+            ago = "just now" if minutes < 1 else "a minute ago" if minutes == 1 else f"{minutes} minutes ago"
+            held[job.id] = (f"dibs named job {n['job']} ({n['name']}) of this session {ago} as filling the disk, which "
+                            f"has {format_size(free)} free. This session's jobs start again once it has over "
+                            f"{format_size(DISK_LOW)} free")  # fmt: skip
+        return held
 
     @staticmethod
     def _disk_fall(samples: list[tuple[float, int]], back: int) -> float:
@@ -2674,6 +2713,8 @@ class Daemon:
             span = t1 - max(t0, self._writes[top][0][0])
             told = (f"{name[0].upper()}{name[1:]} wrote {format_size(wrote[top])} {_in_the_last(span)}, "
                     f"and the disk has {format_size(free)} free.")  # fmt: skip
+            if j:
+                self._name_writer(j, dev, t1)
             share = "of it" if wrote[top] <= drop else "in that time, more than the disk lost"  # #367
             return f"{line}: {name} wrote {format_size(wrote[top])} {share}.", (j.session, told) if j else None
         return f"{line}, mostly written outside dibs.", None
@@ -3251,6 +3292,8 @@ class Daemon:
             p = current.predictions.get(job.id)
             if self._on_hold(job, hold := self._hold(now)):  # #342
                 view["held"] = {"until": hold["until"], "why": hold["why"]}
+            elif why := self._disk_holds([job], now).get(job.id):  # #378: no end time to give
+                view["held"] = {"until": None, "why": why}
             view.update(
                 position=p.position if p else None,
                 predicted_start=p.start if p else None,

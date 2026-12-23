@@ -183,6 +183,12 @@ command. Each program gets a notice at most once an hour per pane, a script what
 so in a terminal that subagents share, one program's notice doesn't hold back another's (#170).
 Nothing is written into the program's own output, which may be data.
 
+**A low disk.** Under 5G free on a disk the jobs use, every `dibs` command says so, and a job that
+is writing it nearly full is stopped. A session whose job dibs named as the writer, in that line, a
+notice or a stop, in the last 30 minutes, starts no new job in a folder on that disk until it is
+over 5G free again (#378). Its running jobs go on, and other sessions' jobs are unaffected.
+`dibs queue` and `dibs show` say why a held job waits.
+
 **A laptop's sleep.** GPU work running when the machine sleeps may not come back: the NVIDIA
 driver's save of GPU memory can fail, leaving the job spinning with its memory held and the GPU
 idle. So while jobs hold GPU memory, dibs holds a "delay" sleep lock from logind. When logind says
