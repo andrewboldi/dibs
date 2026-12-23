@@ -1545,6 +1545,9 @@ class Daemon:
         rebooted = bool(alive) and alive.get("boot") != procs.boot_id()
         for job in self.store.jobs([State.RUNNING]):
             result = launcher.read_exit(self.paths, job.id)
+            if (result is not None and rebooted and result.get("exit_code") in (143, 137) and not result.get("oom_killed")
+                    and job.stop_reason is None and job.cancel_requested is None):  # fmt: skip
+                result = None  # the shutdown's signal ended it, and its launcher reported that in time (#400)
             if result is not None:
                 self._finish(job, result, now)
             elif job.shim_pid is None and (found := self._find_launcher(job)):

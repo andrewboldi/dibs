@@ -208,6 +208,62 @@ def test_a_job_a_reboot_killed_keeps_the_sleep_counted_before_it(make_daemon, tm
         ]
 
 
+def _stopped_then_found_an_exit_record(make_daemon, tmp_path, monkeypatch, *, boot, retry, code=143, **seen):
+    """A job whose launcher wrote its exit record after dibs stopped; dibs then starts again on `boot`."""
+    now = [time.time()]
+    monkeypatch.setattr(procs, "boot_id", lambda: "boot-a")
+    first = make_daemon(clock=lambda: now[0])
+    submit(first, tmp_path, ["sleep", "30"], vram="all")
+    job_id = submit(first, tmp_path, ["true"], vram="all")  # queued behind the blocker
+    first.tick()
+    dead = subprocess.Popen(["true"])
+    dead.wait()
+    j = job(first, job_id)
+    j.state, j.started, j.shim_pid, j.shim_ticks, j.retry = State.RUNNING, now[0], dead.pid, None, retry
+    for field, value in seen.items():
+        setattr(j, field, value)
+    first.store.update_job(j)
+    first.close()
+    folder = first.paths.job_dir(job_id)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "exit.json").write_text(json.dumps({"exit_code": code, "ended": now[0] + 0.4, "reason": None}))
+    monkeypatch.setattr(procs, "boot_id", lambda: boot)
+    now[0] += 160
+    second = make_daemon(clock=lambda: now[0])
+    second.recover()
+    return job(second, job_id)
+
+
+@pytest.mark.parametrize("code", [143, 137])
+@pytest.mark.parametrize("retry", [False, True])
+def test_a_job_ended_by_a_signal_as_the_machine_went_down_is_lost_to_the_restart(make_daemon, tmp_path, monkeypatch,
+                                                                                 retry, code):
+    # Issue #400: the launcher outlived dibs by 0.4 s in a power-off and wrote exit code 143, which dibs
+    # recorded as the job's own failure.
+    j = _stopped_then_found_an_exit_record(make_daemon, tmp_path, monkeypatch, boot="boot-b", retry=retry, code=code)
+    if retry:
+        assert j.state == State.QUEUED
+        assert [a["reason"] for a in j.attempts] == ["lost: the machine restarted while it ran; retrying"]
+    else:
+        assert (j.state, j.reason) == (State.FAILED, "lost: the machine restarted while it ran")
+
+
+@pytest.mark.parametrize(
+    "boot,code,seen,state",
+    [
+        ("boot-a", 143, {}, State.FAILED),  # no restart: the signal ended it
+        ("boot-b", 1, {}, State.FAILED),  # it failed by itself before the machine went down
+        ("boot-b", 143, {"cancel_requested": 1.0}, State.CANCELLED),
+        ("boot-b", 143, {"stop_reason": "stopped: it wrote too much"}, State.FAILED),
+    ],
+)
+def test_other_exit_records_found_at_a_start_are_taken_as_they_are(make_daemon, tmp_path, monkeypatch, boot, code,
+                                                                   seen, state):
+    j = _stopped_then_found_an_exit_record(make_daemon, tmp_path, monkeypatch, boot=boot, retry=False, code=code, **seen)
+    reason = seen.get("stop_reason") or ("cancelled" if seen else None)
+    assert (j.state, j.exit_code, j.reason) == (state, code, reason)
+
+
 def test_retention_deletes_old_jobs(make_daemon, tmp_path):
     now = [time.time()]
     d = make_daemon(clock=lambda: now[0])
