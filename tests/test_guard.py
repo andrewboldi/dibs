@@ -13,7 +13,7 @@ from dibs import guard, launcher, procs
 from dibs.gpu import GpuProcess
 from dibs.machine import Config
 from dibs.model import Gpu, State
-from dibs.render import render_queue, render_submit
+from dibs.render import render_queue, render_show, render_submit
 from dibs.units import GiB, MiB
 
 PY = sys.executable
@@ -1312,3 +1312,58 @@ def test_gpu_memory_a_program_outside_let_go_of_for_a_moment_stays_planned_aroun
     state["now"] += 31
     d.tick()
     assert job(d, big).state == State.RUNNING
+
+
+ALL_OF_GPU = "all of GPU 0 (7.6G, with 410M in use outside dibs)"  # dibs writes under 1G in MiB
+
+
+def _beside_a_program_dibs_wont_stop(world):
+    """An 8G card with another user's program, which the guard leaves alone, holding 0.4G of it."""
+    d, backend = world()
+    backend.procs = [GpuProcess(1, 0, int(0.4 * GiB))]
+    d.tick()
+    return d, backend
+
+
+def _view(d, job_id):
+    [view] = [j for j in d.snapshot()["jobs"] if j["id"] == job_id]
+    return view
+
+
+def test_a_job_asking_for_all_the_vram_gets_what_programs_dibs_wont_stop_leave(world, tmp_path):
+    # #384: it must not wait forever beside them: they're part of the machine, like the desktop.
+    d, _ = _beside_a_program_dibs_wont_stop(world)
+    echo = [PY, "-c", "import os, time; print(os.environ['DIBS_VRAM'], flush=True); time.sleep(60)"]
+    job_id = submit(d, tmp_path, echo, vram=8 * GiB)
+    j = job(d, job_id)
+    assert j.state == State.RUNNING and j.vram_beside == int(0.4 * GiB)
+    log_file = d.paths.job_dir(job_id) / "output.log"
+    wait_for(lambda: log_file.exists() and str(8 * GiB - int(0.4 * GiB)) in log_file.read_text())
+    view = _view(d, job_id)
+    assert f"It has {ALL_OF_GPU}." in render_submit(view, time.time())
+    assert ALL_OF_GPU in render_show(view, time.time())
+    assert "7.6G" in render_queue(d.snapshot(), color=False)
+
+
+def test_a_job_asking_for_all_the_vram_waits_while_another_job_holds_some(world, tmp_path):
+    d, _ = _beside_a_program_dibs_wont_stop(world)
+    other = submit(d, tmp_path, SLEEPER, vram=GiB)
+    job_id = submit(d, tmp_path, SLEEPER, vram=8 * GiB)
+    d.tick()
+    assert job(d, other).state == State.RUNNING and job(d, job_id).state == State.QUEUED
+    view = _view(d, job_id)
+    assert view["waiting_for"] == f"needs {ALL_OF_GPU}, of which 6.6G is free"
+    assert view["predicted_start"] is not None
+    assert ALL_OF_GPU in render_show(view, time.time())
+    d.cancel([other])
+    run_until(d, lambda: job(d, job_id).state == State.RUNNING)
+
+
+def test_the_retry_with_all_the_vram_runs_beside_a_program_dibs_wont_stop(world, tmp_path):
+    d, backend = _beside_a_program_dibs_wont_stop(world)
+    job_id = _gpu_job(d, tmp_path, 6 * GiB, SLEEPER, retry=True)
+    pid = _job_python_pid(d, job_id)
+    backend.procs.append(GpuProcess(pid, 0, int(7.7 * GiB)))  # past what's left beside the program
+    run_until(d, lambda: job(d, job_id).attempts and job(d, job_id).state == State.RUNNING)
+    j = job(d, job_id)
+    assert j.request.vram == 8 * GiB and j.vram_beside == int(0.4 * GiB)

@@ -95,6 +95,9 @@ class Job:
     ram_limit: int | None = None  # the RAM limit it grew to past its reservation, into RAM nobody reserved (#155)
     retry: bool = False  # its agent marked it safe to run again after a resource failure (#84, #116)
     attempts: list[dict] = field(default_factory=list)  # earlier runs that failed for a resource reason
+    # Of a job asking for all the VRAM: what programs outside dibs that it won't stop held on its card when it
+    # started, which it doesn't get (#384).
+    vram_beside: int = 0
     retry_vram: int | None = None  # the VRAM a stop for going over the reservation advises
     owed_carried: float = 0.0  # what its session owed (or was owed) when it was submitted, in its place
     owed_left: float = 0.0  # what it left its session's next job: payback for a boost, credit for less

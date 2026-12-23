@@ -411,3 +411,15 @@ def test_an_exclusive_job_runs_beside_vram_outside_dibs_when_it_fits():
     assert p.predictions[2].start == NOW + 60
     over = plan(cap(), [], jobs, NOW, outside_vram={0: 9 * GiB})
     assert over.predictions[1].start is None and [s.job_id for s in over.starts] == [2]
+
+
+def test_a_job_asking_for_all_the_vram_takes_what_programs_outside_dibs_leave():
+    # #384: "all" is the whole card less what they hold; only other jobs make it wait.
+    p = plan(cap(), [], [queued(1, req(gpus=1, vram=8 * GiB))], NOW, outside_vram={0: 1 * GiB})
+    assert [s.job_id for s in p.starts] == [1]
+    busy = running(1, req(gpus=1, vram=GiB, time=600), cpu_ids=(0,), gpu_ids=(0,))
+    p = plan(cap(), [busy], [queued(2, req(gpus=1, vram=8 * GiB))], NOW, outside_vram={0: 1 * GiB})
+    assert p.starts == [] and p.predictions[2].start == NOW + 600
+    assert p.predictions[2].reason == "needs all of GPU 0 (7G, with 1G in use outside dibs), of which 6G is free"
+    p = plan(cap(), [], [queued(1, req(gpus=1, vram=8 * GiB))], NOW, outside_vram={0: 8 * GiB})
+    assert p.starts == [] and p.predictions[1].start is None  # nothing left to give it

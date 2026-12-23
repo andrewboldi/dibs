@@ -169,7 +169,7 @@ def job_env(job: Job, instance: str, vendor: str = "nvidia", tmp: Path | None = 
     env["DIBS_INSTANCE"] = instance
     env["DIBS_CPUS"] = str(job.request.cpus)
     env["DIBS_MEM"] = str(job.request.mem)
-    env["DIBS_VRAM"] = str(job.request.vram)
+    env["DIBS_VRAM"] = str(job.request.vram - job.vram_beside)  # all of it: what dibs could give (#384)
     env["DIBS_GPUS"] = ",".join(str(g) for g in job.gpu_ids)
     if job.request.igpu:
         igpu_env(env)

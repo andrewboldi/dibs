@@ -78,7 +78,10 @@ so dibs doesn't hand that out either: a job that doesn't fit beside it on a GPU 
 like `needs 6G VRAM (4.6G free, 3.4G in use outside dibs)`. With `guard = "off"` or `"warn"` that's
 every program outside dibs; with the guard on, the ones it leaves alone (above). A program the guard is
 about to stop isn't counted. As with RAM, dibs plans with the most held over the last 30 seconds, and
-takes it first from any memory `vram` keeps back from jobs. In every mode, `dibs top` and `dibs queue`
+takes it first from any memory `vram` keeps back from jobs. A job asking for all of a GPU
+(`--vram all`, or as much as it has) doesn't wait for those programs: it gets what they leave, once no
+other job holds memory there, and is told so: `all of GPU 0 (7.6G, with 0.4G in use outside dibs)`.
+Its `DIBS_VRAM` is that size. In every mode, `dibs top` and `dibs queue`
 show what's used outside dibs, and a job may borrow only what those programs leave.
 
 **Timing runs.** `--exclusive` gives a job the machine to itself, for benchmarks: it waits until no

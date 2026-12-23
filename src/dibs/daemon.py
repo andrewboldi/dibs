@@ -52,7 +52,7 @@ from dibs.model import (
     vram_to_ask,
 )
 from dibs.paths import Paths, ensure_dirs, get_paths
-from dibs.planner import OVERRUN_FRACTION, OVERRUN_MIN, Plan, Queued, Running, plan
+from dibs.planner import OVERRUN_FRACTION, OVERRUN_MIN, Plan, Queued, Running, plan, asks_all_vram
 from dibs.store import Store
 from dibs import suspend as suspend_mod
 from dibs.suspend import Suspend
@@ -260,7 +260,7 @@ def _idle_message(job: Job, now: float, waiting: int, by_ask: bool = False) -> s
     jobs = "1 job waits" if waiting == 1 else f"{waiting} jobs wait"
     if by_ask:
         # dibs sets a job's ask aside until it ends, whatever its processes hold (#412).
-        asked = format_size(job.request.vram * len(job.gpu_ids))
+        asked = format_size((job.request.vram - job.vram_beside) * len(job.gpu_ids))
         holds = f"{format_size(job.gpu_idle_held)} of it" if job.gpu_idle_held else "none of it"
         return (f"Job {job.id} has {asked} of GPU memory set aside and holds {holds}, with the GPU idle for "
                 f"{format_duration(now - (job.gpu_idle_since or now))}, while {jobs} for GPU memory. dibs keeps what a "
@@ -1319,6 +1319,14 @@ class Daemon:
             planned[g.index] = max(0, peak - (self._gpu_size.get(g.index, g.vram) - g.vram))
         return planned
 
+    def _beside_all(self, request: Request, gpu_ids: Sequence[int]) -> int:
+        """What a job asking for all the VRAM doesn't get of each of its GPUs, being what programs outside
+        dibs keep there (#384); 0 for one asking for a size."""
+        if not asks_all_vram(request, self.capacity):
+            return 0
+        kept = self._planned_outside_vram()
+        return max((kept.get(g, 0) for g in gpu_ids), default=0)
+
     def schedule(self) -> None:
         """Start every queued job the plan says can start now: none while jobs are paused for a sleep, whose
         GPU memory sits in their RAM until the wake (#293)."""
@@ -1354,6 +1362,7 @@ class Daemon:
                 job.hard_limit, spare, given = job.request.mem + step, spare - step, given + step
             job.borrowed_ram = borrowed
             job.cpu_ids, job.gpu_ids = list(start.cpu_ids), list(start.gpu_ids)
+            job.vram_beside = self._beside_all(job.request, job.gpu_ids)
             job.started, job.state = now, State.RUNNING
             started.add(job.session)  # it left the queue, launched or not
             job.sleep_at_start = self.slept()
@@ -3089,6 +3098,7 @@ class Daemon:
         job.borrowed_ram = job.evicted = job.grew_borrowed = job.swap_stopped = False
         job.peak_mem = job.peak_shmem = job.peak_shmem_mapped = job.peak_vram = job.ram_limit = job.peak_swap = None
         job.peak_escaped = None
+        job.vram_beside = 0
         job.sleep_at_start, job.asleep = None, 0.0
         with contextlib.suppress(FileNotFoundError):
             (self.paths.job_dir(job.id) / "exit.json").unlink()
@@ -3179,6 +3189,11 @@ class Daemon:
                 behind=p.behind if p else None,
                 after=dict(zip(("id", "over", "estimate"), p.after)) if p and p.after else None,
             )
+            kept = self._planned_outside_vram()
+            big = [g.index for g in self.capacity.gpus if g.vram >= job.request.vram]
+            if big:  # the card "all" would take, as the planner names it
+                view["beside_gpu"] = min(big, key=lambda g: kept.get(g, 0))
+                view["vram_beside"] = self._beside_all(job.request, [view["beside_gpu"]])
         elif job.state == State.RUNNING:
             started = (job.started or now) + self._asleep(job)
             view["asleep"] = self._asleep(job)
