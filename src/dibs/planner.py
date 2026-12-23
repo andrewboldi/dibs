@@ -39,6 +39,7 @@ class Queued:
     tag: float
     submitted: float
     asked_vram: int | None = None  # what it asks for, when it's planned at more: its earlier runs held more (#183)
+    held_by: tuple[int, str] | None = None  # the run in another folder that held that much, and its script (#389)
 
 
 @dataclass(frozen=True)
@@ -291,7 +292,9 @@ def _reason(
                 where = f"{most} free" if len(free_vram) == 1 else f"at most {most} free on one GPU"
                 short.append(f"{vram} VRAM ({where})")
                 if q.asked_vram is not None and q.asked_vram < req.vram:  # #183
-                    short[-1] += f": its earlier runs held that much, though it asks for {format_size(q.asked_vram)}"
+                    who = (f"job {q.held_by[0]}, a run of {q.held_by[1]} in another folder," if q.held_by
+                           else "its earlier runs")  # fmt: skip
+                    short[-1] += f": {who} held that much, though it asks for {format_size(q.asked_vram)}"
     if req.igpu and free_igpu < 1:  # #276
         holder = f" (#{igpu_holders[0]} has it)" if len(igpu_holders) == 1 else ""
         short.append(f"the integrated GPU{holder}")

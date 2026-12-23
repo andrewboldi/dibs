@@ -128,6 +128,8 @@ class Job:
     grew_borrowed: bool = False  # this run grew into RAM other jobs reserved but weren't using (#182)
     snapshot: str | None = None  # the repository this job runs a copy of, made at submit (#172)
     snapshot_kept: str | None = None  # where that copy is kept, when the job wrote files into it
+    script_hash: str | None = None  # sha256 of its script's content at submit: what matches it across folders (#389)
+    history_vram_elsewhere: int | None = None  # the run in another folder history_vram comes from (#389)
     background: dict | None = None  # beside an exclusive job: other programs' CPU use, mean and max cores (#112)
 
 
@@ -353,6 +355,13 @@ def script_name(argv: Sequence[str]) -> str | None:
     file name (a copy of the code puts it under another path), or "-m module"."""
     script = script_of(argv)
     return script if not script or script.startswith("-m ") else os.path.basename(script)
+
+
+def elsewhere(ids: Sequence[int]) -> str:
+    """For what quotes a session's runs in its other folders (#229): where they ran and which jobs they were,
+    so the agent can tell what they were (#389)."""
+    listed = f"s {', '.join(map(str, ids[:-1]))} and {ids[-1]}" if len(ids) > 1 else f" {ids[0]}"
+    return f" in this session's other folders (job{listed})"
 
 
 def default_name(argv: Sequence[str]) -> str:

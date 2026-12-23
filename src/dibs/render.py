@@ -6,7 +6,7 @@ import shlex
 import time
 import unicodedata
 
-from dibs.model import GPU_IDLE_AFTER, SHOWS_AFTER, script_name, script_of
+from dibs.model import GPU_IDLE_AFTER, SHOWS_AFTER, elsewhere, script_name, script_of
 from dibs.units import format_duration, format_size
 
 _COLORS = {"running": "32", "queued": "33", "failed": "31", "done": "2", "cancelled": "2"}
@@ -145,7 +145,11 @@ def _sizing(job: dict) -> str:
     sizing = job.get("sizing")
     if not sizing:
         return ""
-    fact = f" Its last {sizing['runs']} runs peaked at {format_size(sizing['peak'])}: --mem {format_size(sizing['suggest'])}"
+    if sizing.get("elsewhere"):  # not runs of this job's folder: say where they ran, and which jobs (#389)
+        runs = f"The last {sizing['runs']} runs of {script_name(job['argv'])}{elsewhere(sizing['elsewhere'])}"
+    else:
+        runs = f"Its last {sizing['runs']} runs"
+    fact = f" {runs} peaked at {format_size(sizing['peak'])}: --mem {format_size(sizing['suggest'])}"
     if job["state"] == "queued":
         return f"{fact} would start it sooner (--replace {job['id']} keeps its place)."
     return f"{fact} would do."

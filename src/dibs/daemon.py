@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import faulthandler
 import fcntl
+import hashlib
 import json
 import logging
 import logging.handlers
@@ -17,6 +18,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import statistics
 import subprocess
 import sys
@@ -43,6 +45,7 @@ from dibs.model import (
     DEFAULT_PRIORITY,
     compute_tag,
     default_name,
+    elsewhere as elsewhere_runs,
     folder_places,
     lined_at,
     next_owed,
@@ -116,6 +119,7 @@ HEAVY_SHARE = 1 / 6  # of the machine's cores, at least 2
 TELL_EVERY = 3600.0  # seconds: at most this often per terminal
 HOOK_WAIT = 1800.0  # seconds: messages a session's Claude Code hook leaves waiting this long go to its commands (#333)
 MESSAGES = ("stop", "heavy", "idle_gpu", "disk_writer", "gpu_unasked", "failed", "advice")  # what sessions are told
+SCRIPT_MAX = 8 * MiB  # a larger file isn't read at submit: it matches no run in another folder (#389)
 VRAM_STOP = "stopped: used "  # how the reason starts for a job stopped for more GPU memory than it asked
 _FLAG_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # a session id safe as a flag's file name (#333)
 TOLD_WINDOW = 86400.0  # how far back a session is told, at its next dibs command, what the guard stopped (#135)
@@ -196,6 +200,23 @@ def swap_limit(job: Job) -> int:
     return 0 if job.request.exclusive else int(job.request.mem * SPILL_SHARE)
 
 
+def _script_hash(cwd: str, argv: list[str]) -> str | None:
+    """The sha256 of the content of the script a command runs, to tell a copy of it from another script of the
+    same name (#389); None when it runs no script file, or one that can't be read."""
+    script = script_of(argv)
+    if not script or script.startswith("-m "):
+        return None
+    path = os.path.join(cwd, script)
+    try:
+        found = os.stat(path)
+        if not stat.S_ISREG(found.st_mode) or found.st_size > SCRIPT_MAX:  # reading a pipe would hang the daemon
+            return None
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except (OSError, ValueError):
+        return None
+
+
 def _awake(job: Job) -> float:
     """How long a finished run ran, the time the machine slept left out; 0 if it never started."""
     if job.started is None or job.ended is None:
@@ -223,13 +244,6 @@ def _shows_ram(job: Job) -> bool:
         return False
     killed = job.state == State.FAILED and (job.reason or "").startswith("killed: went over its")
     return job.state == State.DONE or _awake(job) >= SHOWS_AFTER or killed
-
-
-def _elsewhere(ids: Sequence[int]) -> str:
-    """For advice that quotes a session's runs in its other folders (#229): where they ran and which jobs
-    they were, so the agent can tell whether they ran the same code (#389)."""
-    listed = f"s {', '.join(map(str, ids[:-1]))} and {ids[-1]}" if len(ids) > 1 else f" {ids[0]}"
-    return f" in this session's other folders (job{listed})"
 
 
 def _holding(job: Job, mem: int | None = None, vram: int | None = None, igpu: bool = False) -> Request:
@@ -577,6 +591,8 @@ class Daemon:
             tag, plain_tag = min(tag, replaced.tag), min(plain_tag, _plain(replaced))
             carried, left, passed = replaced.owed_carried, replaced.owed_left, []
             kept = [tag, plain_tag]
+        content = _script_hash(cwd, list(argv))
+        history_vram, vram_elsewhere = self._history_vram(cwd, list(argv), request, session, content)
         job = Job(
             id=0,
             name=req.get("name") or default_name(argv),
@@ -595,9 +611,11 @@ class Daemon:
             retry=req.get("retry") is True,  # the agent's choice: only it knows the job is safe to repeat (#116)
             owed_carried=carried,
             owed_left=left,
-            history_mem=self._history_mem(cwd, list(argv), session),
-            history_vram=self._history_vram(cwd, list(argv), request, session),
-            history_longest=self._history_longest(cwd, list(argv), request, session),
+            script_hash=content,
+            history_mem=self._history_mem(cwd, list(argv), session, content),
+            history_vram=history_vram,
+            history_vram_elsewhere=vram_elsewhere,
+            history_longest=self._history_longest(cwd, list(argv), request, session, content),
             kept=kept if keeps else None,
             # It lines up where the job it replaced did (#282); one made before #282 kept its place another
             # way, and so does a replacement of it, so nothing moves.
@@ -634,7 +652,7 @@ class Daemon:
             response["replaced"] = replaced.id
             response["kept_place"] = keeps
         # What the same command used before, so the agent can size its next request from it.
-        earlier, match = self._earlier(job.cwd, job.argv, session, lambda j: j.started is not None)
+        earlier, match = self._earlier(job.cwd, job.argv, session, job.script_hash, lambda j: j.started is not None)
         response["earlier"] = [job_to_dict(j) for j in earlier[:3]]
         response["earlier_match"] = match
         # How the session's recent estimates compared with real run times (#95): feedback only, the
@@ -665,12 +683,13 @@ class Daemon:
         """Runs like `job` that went past their estimates, each with how long it ran, or has run so far (#387):
         among the OVER_ASK_LOOK newest that ended, however they ended (#351), and those running now. Like it:
         the same script here, or the same command without one, or with `any_folder`, the session's scripts of
-        the same file name (#229)."""
+        the same file name and content (#229, #389)."""
         script = script_of(job.argv)
         if any_folder:
             name = script_name(job.argv)
-            runs = self.store.earlier_runs_in_session(job.session, name, now - SESSION_RUNS_AGE, limit=OVER_ASK_LOOK)
-            alike = lambda j: j.session == job.session and script_of(j.argv) and script_name(j.argv) == name  # noqa: E731
+            runs = self._in_other_folders(job.session, job.argv, job.script_hash, now, lambda j: True, OVER_ASK_LOOK)
+            alike = lambda j: (j.session == job.session and script_of(j.argv) and script_name(j.argv) == name  # noqa: E731
+                               and job.script_hash is not None and j.script_hash == job.script_hash)  # fmt: skip
         elif script:
             runs = self.store.earlier_runs_of_script(job.cwd, script, limit=OVER_ASK_LOOK)
             alike = lambda j: j.cwd == job.cwd and script_of(j.argv) == script  # noqa: E731
@@ -1160,7 +1179,8 @@ class Daemon:
              for j in running],
             # A job that asks for less GPU memory than its command's earlier runs held is planned at what
             # they held: nothing holds a job that renders to its reservation (#173, #183).
-            [Queued(j.id, replace(j.request, vram=j.history_vram), j.tag, j.submitted, asked_vram=j.request.vram)
+            [Queued(j.id, replace(j.request, vram=j.history_vram), j.tag, j.submitted, asked_vram=j.request.vram,
+                    held_by=(j.history_vram_elsewhere, script_name(j.argv)) if j.history_vram_elsewhere else None)
              if j.history_vram and j.request.gpus and j.history_vram > j.request.vram
              else Queued(j.id, j.request, j.tag, j.submitted) for j in queued if not self._on_hold(j, hold)],
             now,
@@ -1181,14 +1201,17 @@ class Daemon:
             self._holders = (now, holders, procs.tmp_files())
         return self._holders[1], self._holders[2]
 
-    def _history_vram(self, cwd: str, argv: list[str], request: Request, session: str) -> int | None:
+    def _history_vram(self, cwd: str, argv: list[str], request: Request, session: str,
+                      content: str | None) -> tuple[int | None, int | None]:  # fmt: skip
         """The most GPU memory earlier runs of the same command here (or the same script) held, at most a
-        GPU's worth, for a job that asks for a GPU (#183); None for one that doesn't."""
+        GPU's worth, for a job that asks for a GPU (#183); None for one that doesn't. With it, the run that
+        held that much, when it ran in another folder (#389)."""
         if not request.gpus:
-            return None
-        runs, _ = self._earlier(cwd, argv, session, _held_vram)
-        most = max((j.peak_vram for j in runs), default=0)
-        return min(most, max((g.vram for g in self.capacity.gpus), default=0)) or None
+            return None, None
+        runs, match = self._earlier(cwd, argv, session, content, _held_vram)
+        top = max(runs, key=lambda j: j.peak_vram, default=None)
+        most = min(top.peak_vram if top else 0, max((g.vram for g in self.capacity.gpus), default=0)) or None
+        return most, top.id if most and match == "session" else None
 
     def _young_vram(self, job: Job, now: float) -> int | None:
         """What a running job's command's earlier runs held on the GPU, for its first ten minutes, while its
@@ -1196,19 +1219,20 @@ class Daemon:
         ran = now - (job.started or now) - self._asleep(job)
         return job.history_vram if job.history_vram and ran < YOUNG else None
 
-    def _history_mem(self, cwd: str, argv: list[str], session: str) -> int | None:
+    def _history_mem(self, cwd: str, argv: list[str], session: str, content: str | None) -> int | None:
         """The peak RAM of earlier runs of the same command here (or the same script) that show what it
         needs (#280), if any."""
-        runs, _ = self._earlier(cwd, argv, session, _shows_ram)
+        runs, _ = self._earlier(cwd, argv, session, content, _shows_ram)
         return max((j.peak_mem for j in runs), default=None)
 
-    def _history_longest(self, cwd: str, argv: list[str], request: Request, session: str) -> float | None:
+    def _history_longest(self, cwd: str, argv: list[str], request: Request, session: str,
+                         content: str | None) -> float | None:  # fmt: skip
         """The longest of the earlier runs like this job, by its own running time (sleep left out): the same
         script with the same estimate, when there are LONGEST_RUNS or more (#227); None otherwise."""
         def alike(j: Job) -> bool:
             return j.state == State.DONE and j.started is not None and j.ended is not None and j.request.time == request.time
 
-        runs, _ = self._earlier(cwd, argv, session, alike, limit=12)
+        runs, _ = self._earlier(cwd, argv, session, content, alike, limit=12)
         took = [j.ended - j.started - (j.asleep or 0.0) for j in runs]
         return max(took) if len(took) >= LONGEST_RUNS else None
 
@@ -1216,7 +1240,7 @@ class Daemon:
         """When the job's last ADVISE_RUNS or more runs say its RAM request could be a quarter smaller or more:
         {"runs", "peak", "suggest"}, where suggest is their peak plus a quarter (#212). Only runs that show
         what the command needs count (#280). None after a try with less failed at start (#420)."""
-        runs, match = self._earlier(job.cwd, job.argv, job.session, _shows_ram)
+        runs, match = self._earlier(job.cwd, job.argv, job.session, job.script_hash, _shows_ram)
         if len(runs) < ADVISE_RUNS:
             return None
         peak = max(j.peak_mem for j in runs)
@@ -1237,11 +1261,12 @@ class Daemon:
         return self.store.tried_less(job.cwd, job.argv, job.session, job.request.mem, self.clock() - TRIED_LESS_AGE,
                                      SHOWS_AFTER)  # fmt: skip
 
-    def _earlier(self, cwd: str, argv: list[str], session: str, keep, limit: int = 6) -> tuple[list[Job], str]:
+    def _earlier(self, cwd: str, argv: list[str], session: str, content: str | None, keep,
+                 limit: int = 6) -> tuple[list[Job], str]:  # fmt: skip
         """Earlier runs to size a job from, newest first, and what they match: runs of the same command
         here ("command"), else of the same script here with other arguments ("script"), else the
-        session's recent runs of a script of the same file name in any folder ("session"), since agents
-        submit from fresh copies of their code (#229). Only runs `keep` accepts count, and the newest `limit`
+        session's recent runs, in any folder, of a script of the same file name and the same content
+        ("session"), since agents submit from fresh copies of their code (#229, #389). Only runs `keep` accepts count, and the newest `limit`
         of those are taken, however many it refuses in between (#406)."""
         runs = self.store.earlier_runs(cwd, argv, limit=limit, keep=keep)
         if runs:
@@ -1251,11 +1276,19 @@ class Daemon:
             runs = self.store.earlier_runs_of_script(cwd, script, limit=limit, keep=keep)
             if runs:
                 return runs, "script"
-            since = self.clock() - SESSION_RUNS_AGE
-            runs = self.store.earlier_runs_in_session(session, script_name(argv), since, limit=limit, keep=keep)
+            runs = self._in_other_folders(session, argv, content, self.clock(), keep, limit)
             if runs:
                 return runs, "session"
         return [], "command"
+
+    def _in_other_folders(self, session: str, argv: list[str], content: str | None, now: float, keep,
+                          limit: int) -> list[Job]:  # fmt: skip
+        """The session's recent runs, in any folder, of a script of this file name whose content was this one's.
+        A short name reused for another script doesn't match (#389), nor does a run or a job without a record."""
+        if content is None:
+            return []
+        return self.store.earlier_runs_in_session(session, script_name(argv), now - SESSION_RUNS_AGE, limit=limit,
+                                                  keep=lambda j: j.script_hash == content and keep(j))  # fmt: skip
 
     def _borrowing(self) -> bool:
         """Whether jobs may start on RAM other jobs reserved but aren't using (#86): unless switched off,
@@ -1989,8 +2022,7 @@ class Daemon:
         def newest(keep, limit: int = 6) -> list[Job]:
             """The newest runs `keep` accepts, of those this advice speaks of: the script's here, or the command's."""
             if elsewhere:
-                since = now - SESSION_RUNS_AGE
-                return self.store.earlier_runs_in_session(job.session, script_name(job.argv), since, limit=limit, keep=keep)
+                return self._in_other_folders(job.session, job.argv, job.script_hash, now, keep, limit)
             if script:
                 return self.store.earlier_runs_of_script(job.cwd, script, limit=limit, keep=keep)
             return self.store.earlier_runs(job.cwd, job.argv, limit=limit, keep=keep)
@@ -2006,7 +2038,7 @@ class Daemon:
                              + f". dibs submit --replace {job.id} with more RAM fixes it before it runs."))  # fmt: skip
         sizing = view.get("sizing")
         if "RAM" in (view.get("lacks") or []) and sizing:  # the rule on submit's first line (#212)
-            of = name + (_elsewhere(sizing["elsewhere"]) if sizing.get("elsewhere") else "")
+            of = name + (elsewhere_runs(sizing["elsewhere"]) if sizing.get("elsewhere") else "")
             said.append(("ram_high", f"Job {job.id} waits for {format_size(req.mem)} of RAM; the last {sizing['runs']} runs of "
                          f"{of} peaked at {format_size(sizing['peak'])} at most: --mem {format_size(sizing['suggest'])} "
                          f"would do (dibs submit --replace {job.id})."))  # fmt: skip
@@ -2018,7 +2050,7 @@ class Daemon:
                           and (r.peak_vram or r.state == State.DONE))  # fmt: skip
             vram = [r.peak_vram for r in used]
             if len(vram) >= ADVISE_RUNS and max(vram) < req.vram / 4:
-                of = name + (_elsewhere([r.id for r in used]) if elsewhere else "")  # runs to name: here only (#396)
+                of = name + (elsewhere_runs([r.id for r in used]) if elsewhere else "")  # runs to name: here only (#396)
                 # Never less than dibs plans it at: the command's own runs may have held more than the script's newest,
                 # with other arguments (#410).
                 if not max(vram) and not planned:
@@ -2043,7 +2075,7 @@ class Daemon:
                                      f"{format_duration(f.ended - f.started - (f.asleep or 0.0))}.")  # fmt: skip
                         said.append(("vram_high", line))
             if planned > req.vram:
-                plan_runs, match = self._earlier(job.cwd, job.argv, job.session, _held_vram)
+                plan_runs, match = self._earlier(job.cwd, job.argv, job.session, job.script_hash, _held_vram)
                 if match == "session":
                     # The run it's planned from, named: it may be other code that shares the file's name, and asking
                     # for more would only raise the plan further (#389).
@@ -2074,7 +2106,7 @@ class Daemon:
             estimates = sorted({r.request.time for r in done})
             est = format_duration(estimates[0]) + (f"-{format_duration(estimates[-1])}" if len(estimates) > 1 else "")
             times = ", ".join(format_duration(t) for t in took)
-            of = name + (_elsewhere([r.id for r in done]) if elsewhere else "")
+            of = name + (elsewhere_runs([r.id for r in done]) if elsewhere else "")
             if median < 0.25:
                 said.append(("estimate", f"The last {len(took)} runs of {of} took {times}, against {est} estimates: "
                              "a closer --time gets its jobs started sooner."))  # fmt: skip
