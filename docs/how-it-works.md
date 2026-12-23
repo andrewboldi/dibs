@@ -123,7 +123,8 @@ the way, for one project at a time; the project's jobs then count as a quarter o
 with no payback, until it runs out. `dibs queue` shows it, and every grant is logged.
 
 **The guard.** It stops GPU processes that aren't dibs jobs. It leaves alone other users'
-processes, programs listed in `guard_allow`, programs launched from the desktop, and work that was
+processes, programs listed in `guard_allow`, programs in a folder listed in `guard_allow_folders`
+(below), programs launched from the desktop, and work that was
 already running when it was switched on (including what that work starts later, like torchrun
 restarting a worker), and lists all of them in `dibs queue`. "Launched from the desktop" means the
 process runs in the scope a desktop launcher gives an app (`app-gnome-…`, `app-…@….service`), for an
@@ -132,6 +133,16 @@ are still policed, and so is a process an agent detached with `nohup` or `setsid
 terminal's scope. `guard_desktop = false` polices desktop programs too. On AMD machines it only looks at processes with the ROCm compute device
 (`/dev/kfd`) open, so a desktop's graphics clients are never touched. `guard = "warn"` only lists
 offenders; `guard = "off"` turns it off.
+
+**Folders left alone.** `guard_allow_folders` exempts a project by where it runs, such as one that
+drives hardware in real time and can't wait in line. A program whose working folder is inside a listed
+folder, and everything it starts, is never stopped by the guard (on the GPU, or when RAM runs short) and
+gets no notice about heavy work outside dibs. A program counts as inside a folder when it, or a program
+it runs under, works there, so one that changed folder still counts; dibs looks no higher than the
+program's terminal, so a tmux server started in a listed folder doesn't exempt every pane. When dibs
+stops a program that started one in a listed folder, that one is spared. A background program whose
+starter has exited counts only by its own folder. What these programs use still counts as used outside
+dibs.
 
 The guard also watches RAM, but only while the machine is short of it (the test above). Then it
 stops the largest program outside dibs that holds a tenth of the RAM or more (one that holds a
@@ -217,6 +228,7 @@ vram = "7.5G"        # at most this much VRAM per GPU
 guard = "all"        # "all" stops GPU processes outside dibs, and the largest program outside dibs
                      # when memory runs short; "warn" only lists them, "off"
 guard_allow = ["ollama"]
+guard_allow_folders = ["~/robot"]  # leave alone programs working here, and what they start
 guard_desktop = true # leave alone GPU programs launched from the desktop (not terminals or editors)
 borrow_ram = false   # true plans RAM by use: jobs start in RAM others reserved but aren't using
 huge_pages = false   # true lets jobs have transparent huge pages; off, a job never waits on the

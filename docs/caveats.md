@@ -17,7 +17,8 @@ What dibs doesn't do, or does only partly. Each item says what happens and what 
     is told instead (#158). RAM-heavy work isn't stopped either while the machine has RAM to spare:
     dibs only stops handing out the RAM it uses. When memory runs short, the guard stops the largest
     program outside dibs, which can be a person's own program in a terminal, and one holding a
-    quarter of the RAM goes before any job (#308); `guard_allow` exempts it by name. A swarm of small processes, none holding a tenth of the RAM, is left to
+    quarter of the RAM goes before any job (#308); `guard_allow` exempts it by name, `guard_allow_folders` by the
+    folder it works in. A swarm of small processes, none holding a tenth of the RAM, is left to
     the kernel.
   - An agent determined to get around it could stop the daemon. Agents' instructions tell them
     not to.

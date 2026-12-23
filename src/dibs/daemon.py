@@ -2124,7 +2124,8 @@ class Daemon:
             recent = (u1 - up) / 1e6 / (t1 - tp)
             if cores < heavy or recent < heavy:
                 continue
-            event = guard.heavy_notice(path, cores, t1 - t0, least=heavy, recent=recent)
+            event = guard.heavy_notice(path, cores, t1 - t0, least=heavy, recent=recent,
+                                       folders=self.config.guard_allow_folders)  # fmt: skip
             if event is None:
                 continue
             # The same program is the same script, whatever its arguments: a sweep gets one notice an hour.
@@ -2239,6 +2240,7 @@ class Daemon:
             parents=self.guard_parents,
             instance=self.paths.instance,
             desktop=self.config.guard_desktop,
+            folders=self.config.guard_allow_folders,
             left=left,
         )
         if hog is None:
@@ -2253,7 +2255,7 @@ class Daemon:
             log.info("guard would stop pid %d, holding %s of RAM while the machine is short of memory (warn mode): %s",
                      pid, format_size(held), procs.cmdline(pid))  # fmt: skip
             return False
-        event = guard.stop_for_ram(pid, held, max(0, total - used), total)
+        event = guard.stop_for_ram(pid, held, max(0, total - used), total, self.config.guard_allow_folders)
         if event is None:
             return False
         self._event("stop", event, now)
@@ -2767,6 +2769,7 @@ class Daemon:
             mode=self.config.guard,
             allow=self.config.guard_allow,
             desktop=self.config.guard_desktop,
+            folders=self.config.guard_allow_folders,
             since=self.guard_since,
             my_uid=os.getuid(),
             parents=self.guard_parents,
@@ -2853,7 +2856,7 @@ class Daemon:
             if job.stop_requested is not None:
                 self._push_stop(job, now)
 
-        for event in guard.enforce(verdicts):
+        for event in guard.enforce(verdicts, self.config.guard_allow_folders):
             self._event("stop", event, now)
             log.info("guard stopped pid %d on GPU %d: %s", event["pid"], event["gpu"], event["command"])
         self.outside = [

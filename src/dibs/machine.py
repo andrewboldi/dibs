@@ -24,6 +24,7 @@ class Config:
     keep_days: int = 14
     guard: str = "all"
     guard_allow: tuple[str, ...] = ()
+    guard_allow_folders: tuple[str, ...] = ()  # programs in these folders, and what they start (#390)
     guard_desktop: bool = True  # leave alone GPU programs launched from the desktop (#92)
     # Plan RAM by what running jobs use, not only what they reserved (#86). Off by default since the user's
     # decision of 2026-12-03: dibs doesn't assume use below a request; it tells agents that ask for too much (#339).
@@ -91,6 +92,14 @@ def load_config(path: Path) -> Config:
                     "config setting 'guard_allow' must be a list of program names, like [\"ollama\"]"
                 )
             fields[key] = tuple(value)
+        elif key == "guard_allow_folders":
+            folders = [os.path.expanduser(s) for s in value if isinstance(s, str)] if isinstance(value, list) else []
+            if not isinstance(value, list) or len(folders) != len(value) or not all(map(os.path.isabs, folders)):
+                raise ConfigError(
+                    "config setting 'guard_allow_folders' must be a list of folders, each a full path or "
+                    'starting with ~, like ["~/robot"]'
+                )
+            fields[key] = tuple(os.path.realpath(f) for f in folders)
         elif key == "guard_desktop":
             if not isinstance(value, bool):
                 raise ConfigError("config setting 'guard_desktop' must be true or false")

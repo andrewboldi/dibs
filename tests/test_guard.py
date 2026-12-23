@@ -1083,3 +1083,126 @@ def test_a_job_that_reserved_vram_and_never_used_the_gpu_records_a_peak_of_zero(
     job_id = resp["job"]["id"]
     run_until(d, lambda: d.store.get_job(job_id).state == State.DONE)
     assert d.store.get_job(job_id).peak_vram == (None if blind else 0)
+
+
+# Folders the guard leaves alone (#390) ----------------------------------------------------------
+
+
+@pytest.fixture
+def folders(tmp_path):
+    """A folder on the guard's allow list, and one that isn't."""
+    allowed, other = tmp_path / "allowed", tmp_path / "other"
+    (allowed / "deep").mkdir(parents=True)
+    other.mkdir()
+    return allowed, other
+
+
+def _allowing(folder, **kw):
+    return Config(guard_allow_folders=(os.path.realpath(folder),), **kw)
+
+
+def _child_running(parent, argv0=PY):
+    child = wait_for(lambda: next(iter(procs.descendants(parent)), None))
+    exec_done(child, argv0)
+    return child
+
+
+def test_a_gpu_program_in_an_allowed_folder_is_left_alone(world, spawned, folders):
+    allowed, other = folders
+    d, backend = world(_allowing(allowed))
+    inside = spawned(SLEEPER, cwd=allowed / "deep", stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    elsewhere = spawned(SLEEPER, cwd=other)
+    backend.procs = [GpuProcess(inside.pid, 0, GiB), GpuProcess(elsewhere.pid, 0, GiB)]
+    d.tick()
+    assert elsewhere.wait(timeout=5) == -9
+    assert procs.alive(inside.pid) and outside(d)[inside.pid] == "in an allowed folder"
+    assert [(e["kind"], e["pid"]) for e in d.store.events(0)] == [("stop", elsewhere.pid)]
+
+
+def test_what_an_allowed_program_started_is_left_alone_after_it_changed_folder(world, spawned, folders):
+    allowed, other = folders
+    d, backend = world(_allowing(allowed))
+    script = f"(cd {shlex.quote(str(other))} && exec {shlex.join(SLEEPER)}); true"
+    shell = spawned(["sh", "-c", script], cwd=allowed)
+    child = _child_running(shell.pid)
+    backend.procs = [GpuProcess(child, 0, GiB)]
+    d.tick()
+    assert procs.alive(child) and outside(d) == {child: "in an allowed folder"}
+    procs.stop_with_message([shell.pid], None)
+
+
+def test_the_folder_of_the_terminal_itself_does_not_cover_its_panes(world, spawned, folders):
+    # A tmux server or terminal started in an allowed folder starts every pane: its folder isn't theirs.
+    allowed, other = folders
+    d, backend = world(_allowing(allowed))
+    terminal = (
+        "import os, sys, time\n"
+        "pid, fd = os.forkpty()\n"
+        f"if not pid:\n    os.chdir({str(other)!r})\n    os.execv(sys.executable, {SLEEPER!r})\n"
+        "time.sleep(60)\n"
+    )
+    server = spawned([PY, "-c", terminal], cwd=allowed)
+    pane = _child_running(server.pid)
+    backend.procs = [GpuProcess(pane, 0, GiB)]
+    d.tick()
+    wait_for(lambda: not procs.alive(pane))
+
+
+def test_stopping_a_program_spares_what_it_started_in_an_allowed_folder(world, spawned, folders):
+    allowed, other = folders
+    d, backend = world(_allowing(allowed))
+    script = f"(cd {shlex.quote(str(allowed))} && exec {shlex.join(SLEEPER)}) ; true"
+    shell = spawned(["sh", "-c", script], cwd=other, start_new_session=True)
+    child = _child_running(shell.pid)
+    backend.procs = [GpuProcess(shell.pid, 0, GiB)]
+    d.tick()
+    assert shell.wait(timeout=5) == -9
+    assert procs.alive(child) and procs.state(child) != "T"
+    os.kill(child, 9)
+
+
+def test_the_ram_guard_stops_the_largest_program_outside_the_allowed_folders(short_world, spawned, folders):
+    allowed, other = folders
+    d, state, run, place = short_world(_allowing(allowed))
+    inside = spawned(SLEEPER, env=CLEAN_ENV, cwd=allowed)
+    elsewhere = spawned(SLEEPER, env=CLEAN_ENV, cwd=other)
+    place(inside.pid), place(elsewhere.pid)
+    state["programs"] = [(inside.pid, 9 * GiB), (elsewhere.pid, 3 * GiB)]
+    run(18)
+    assert elsewhere.wait(timeout=5) == -9 and procs.alive(inside.pid)
+
+
+@pytest.mark.parametrize("mode", ["all", "off"])
+def test_no_heavy_work_notice_for_a_program_in_an_allowed_folder(
+    make_daemon, spawned, folders, tmp_path, monkeypatch, mode
+):
+    allowed, other = folders
+    state = {"now": time.time(), "usec": 0}
+    pane = "/app.slice/tmux-spawn-f3cc.scope"
+    d = make_daemon(config=_allowing(allowed, guard=mode), clock=lambda: state["now"],
+                    panes=lambda: {pane: state["usec"]})  # fmt: skip
+    scope = tmp_path / "cgroup" / pane.lstrip("/")
+    scope.mkdir(parents=True)
+    monkeypatch.setattr(procs, "CGROUP_ROOT", str(tmp_path / "cgroup"))
+    rates = {}
+    monkeypatch.setattr(procs, "cpu_rate", lambda pid: rates.get(pid, 0.0))
+    cores = len(d.capacity.cpus)
+
+    def busy_for(seconds):
+        for _ in range(seconds // 15):
+            state["now"] += 15
+            state["usec"] += int(15 * 1e6 * cores)
+            d.tick()
+
+    inside = spawned(SLEEPER, cwd=allowed, env=CLEAN_ENV)
+    (scope / "cgroup.procs").write_text(f"{inside.pid}\n")
+    rates[inside.pid] = cores
+    busy_for(180)
+    assert [e for e in d.store.events(0) if e["kind"] == "heavy"] == []
+    elsewhere = spawned(SLEEPER, cwd=other, env=CLEAN_ENV)
+    (scope / "cgroup.procs").write_text(f"{inside.pid}\n{elsewhere.pid}\n")
+    rates[elsewhere.pid] = cores / 2
+    busy_for(60)
+    [told] = [e for e in d.store.events(0) if e["kind"] == "heavy"]
+    # The allowed program's cores aren't counted as the other's.
+    assert told["pid"] == elsewhere.pid and f"about {max(1, round(cores / 2))} cores" in told["message"]
