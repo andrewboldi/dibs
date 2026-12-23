@@ -184,7 +184,9 @@ so in a terminal that subagents share, one program's notice doesn't hold back an
 Nothing is written into the program's own output, which may be data.
 
 **A low disk.** Under 5G free on a disk the jobs use, every `dibs` command says so, and a job that
-is writing it nearly full is stopped. A session whose job dibs named as the writer, in that line, a
+is writing it nearly full is stopped. A fast drop no bigger than one the disk got back in the last
+10 minutes, as a scratch file written again makes, is left a second to see whether it goes on
+(#388). A session whose job dibs named as the writer, in that line, a
 notice or a stop, in the last 30 minutes, starts no new job in a folder on that disk until it is
 over 5G free again (#378). Its running jobs go on, and other sessions' jobs are unaffected.
 `dibs queue` and `dibs show` say why a held job waits.

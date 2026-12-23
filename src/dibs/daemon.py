@@ -9,6 +9,7 @@ import contextlib
 import faulthandler
 import fcntl
 import hashlib
+import itertools
 import json
 import logging
 import logging.handlers
@@ -93,6 +94,7 @@ DISK_STOP_WINDOW = 600.0  # seconds: the drop, and what each job wrote, that a s
 DISK_STOP_AHEAD = 3.0  # seconds: a disk that would be full this soon, at the rate it fell over the last 2 s, stops its writer too (#315)
 DISK_STOP_NEXT = 2.0  # seconds: or this soon at the rate of the last second alone, too fast to watch for another (#362)
 DISK_HOLD_FOR = 1800.0  # seconds: a session whose job was named for filling a low disk starts no new job on it (#378)
+DISK_REPEAT = 1.1  # a fast drop up to this many times one the disk got back in DISK_STOP_WINDOW is a repeat of it (#388)
 PRESSURE_LIMIT = 10.0  # percent (PSI some avg10): above it, no job starts on borrowed RAM
 EVICT_PRESSURE = procs.SHORT_PRESSURE  # percent: memory pressure this high for EVICT_AFTER stops a borrower (#114)
 EVICT_AFTER = 10.0  # seconds
@@ -483,6 +485,7 @@ class Daemon:
         self._disk: dict[int, deque[tuple[float, int]]] = {}  # disk (st_dev) -> (time, bytes free)
         self._disk_paths: dict[int, str] = {}  # disk (st_dev) -> a path on it, from the last look (#315)
         self._writes: dict[int, deque[tuple[float, int]]] = {}  # job -> (time, bytes it had written)
+        self._disk_waited: dict[int, float] = {}  # disk -> the sample whose repeat drop was left a glance (#388)
         self._disk_at = -math.inf
         self._disk_line: str | None = None  # what every command says while a disk is low
         self._copy_sizes: dict[int, int] = {}  # job -> bytes of its --snapshot copy
@@ -2583,13 +2586,19 @@ class Daemon:
         one's (#315), stop the running job there that wrote at least half of its drop over the last
         DISK_STOP_WINDOW, before the disk fills: programs that can't write then fail, agent CLIs among
         them (#224). One big file written within a second, which leaves room, isn't a writer about to
-        fill the disk (#362). A disk filling from outside dibs stops no job, and --retry doesn't run the
+        fill the disk (#362), and a fast drop no bigger than one the disk got back lately waits a glance:
+        a scratch file written again, unless the disk goes on falling (#388). A disk filling from outside dibs stops no job, and --retry doesn't run the
         stopped one again."""
         for dev, samples in self._disk.items():
             recent = [s for s in samples if s[0] >= now - DISK_STOP_WINDOW]
             (t0, free0), (t1, free) = recent[0], recent[-1]
             last, lately = self._disk_fall(recent, 1), self._disk_fall(recent, 2)
-            soon = free < max(last * DISK_STOP_NEXT, lately * DISK_STOP_AHEAD)
+            next_ = free < last * DISK_STOP_NEXT
+            soon = next_ or free < lately * DISK_STOP_AHEAD
+            waited = len(recent) > 2 and recent[-2][0] == self._disk_waited.get(dev)
+            if waited:  # the glance after the wait: `lately` still counts the drop it waited on
+                soon = free < last * DISK_STOP_AHEAD
+            repeat = not waited and soon and free >= DISK_STOP_FREE and self._got_back(recent)
             if (free >= DISK_STOP_FREE and not soon) or free0 <= free or t1 - t0 < 60:
                 continue
             wrote, since = {}, {}
@@ -2601,12 +2610,19 @@ class Daemon:
             top = max(wrote, key=wrote.__getitem__, default=None)
             if top is None or wrote[top] < (free0 - free) / 2:
                 continue
+            if repeat:
+                self._disk_waited[dev] = t1
+                continue
             job = next(j for j in jobs if j.id == top)
             # Over the time its writes were counted, not all the disk's samples': a job that began a minute ago (#422).
             job.stop_reason = (f"stopped: it wrote {format_size(wrote[top])} {_in_the_last(t1 - max(t0, since[top]))}, "
                                f"and the disk had {format_size(free)} free")  # fmt: skip
-            if free >= DISK_STOP_FREE:
-                job.stop_reason += f", falling {format_size(round(max(last, lately)))} a second"
+            if free >= DISK_STOP_FREE:  # too fast to reach the floor: name the drop (#388)
+                since_t, before = recent[-2] if next_ and not waited else recent[max(-3, -len(recent))]
+                took = round(t1 - since_t)
+                job.stop_reason = (f"stopped: it wrote {format_size(wrote[top])} {_in_the_last(t1 - max(t0, since[top]))}, "
+                                   f"and the disk fell from {format_size(before)} to {format_size(free)} free within "
+                                   f"{'a second' if took <= 1 else f'{took} seconds'} while it wrote")  # fmt: skip
             job.stop_requested = now
             self.store.update_job(job)
             self._name_writer(job, dev, now)
@@ -2648,6 +2664,18 @@ class Daemon:
                             f"has {format_size(free)} free. This session's jobs start again once it has over "
                             f"{format_size(DISK_LOW)} free")  # fmt: skip
         return held
+
+    @staticmethod
+    def _got_back(samples: list[tuple[float, int]]) -> bool:
+        """Whether the fall over the last two glances is no bigger than one the disk got back before it:
+        a fall of that size followed by a rise of it, among the earlier samples."""
+        if len(samples) < 3:
+            return False
+        fall = samples[-3][1] - samples[-1][1]
+        earlier = [free for _, free in samples[:-2]]
+        later = list(itertools.accumulate(reversed(earlier), max))[::-1]  # the most free from each on
+        back = max(min(before, after) - free for before, free, after in zip(itertools.accumulate(earlier, max), earlier, later))
+        return fall <= back * DISK_REPEAT
 
     @staticmethod
     def _disk_fall(samples: list[tuple[float, int]], back: int) -> float:
