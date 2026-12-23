@@ -133,7 +133,7 @@ HOLDERS_EVERY = 10.0  # seconds: what holds RAM outside dibs is read this often 
 ADVISE_RUNS = 5  # runs of a script it takes to say how it uses what it asks for (#169)
 OVER_ASK_RUNS = 3  # runs that finished well, the job's own too, that must agree it asked for far too much (#336)
 OVER_ASK_CPU_RAN = 120.0  # seconds: a shorter run says little about how many CPUs it keeps busy (#336)
-OVER_ASK_LOOK = 15  # a script's newest runs the over-ask rule reads, so failed starts don't hide a run's RAM (#351)
+OVER_ASK_LOOK = 15  # a script's newest runs read for those that went past their estimates (#387)
 LONGEST_RUNS = 3  # earlier runs like a job it takes to expect an overrun as long as the longest (#227)
 SHOWS_RAM_AFTER = 60.0  # seconds: a run that failed or was cancelled sooner doesn't show what its command needs (#280)
 TRIED_LESS_AGE = 7 * 86400.0  # seconds: how long a try with less RAM that failed at start holds back advice to ask for less (#420)
@@ -1222,17 +1222,18 @@ class Daemon:
         """Earlier runs to size a job from, newest first, and what they match: runs of the same command
         here ("command"), else of the same script here with other arguments ("script"), else the
         session's recent runs of a script of the same file name in any folder ("session"), since agents
-        submit from fresh copies of their code (#229). Only runs `keep` accepts count."""
-        runs = [j for j in self.store.earlier_runs(cwd, argv, limit=limit) if keep(j)]
+        submit from fresh copies of their code (#229). Only runs `keep` accepts count, and the newest `limit`
+        of those are taken, however many it refuses in between (#406)."""
+        runs = self.store.earlier_runs(cwd, argv, limit=limit, keep=keep)
         if runs:
             return runs, "command"
         script = script_of(argv)
         if script:
-            runs = [j for j in self.store.earlier_runs_of_script(cwd, script, limit=limit) if keep(j)]
+            runs = self.store.earlier_runs_of_script(cwd, script, limit=limit, keep=keep)
             if runs:
                 return runs, "script"
             since = self.clock() - SESSION_RUNS_AGE
-            runs = [j for j in self.store.earlier_runs_in_session(session, script_name(argv), since, limit=limit) if keep(j)]
+            runs = self.store.earlier_runs_in_session(session, script_name(argv), since, limit=limit, keep=keep)
             if runs:
                 return runs, "session"
         return [], "command"
@@ -1960,14 +1961,22 @@ class Daemon:
         agents, and a loop's submit may be the one told. Each kind at most once an hour per script."""
         script = script_of(job.argv)
         name = os.path.basename(script) if script and not script.startswith("-m ") else (script or os.path.basename(job.argv[0]))
-        by_command = self.store.earlier_runs(job.cwd, job.argv, limit=6)
-        by_script = self.store.earlier_runs_of_script(job.cwd, script, limit=6) if script else []
-        by_session = []
-        if script and not (by_command or by_script):  # a fresh copy of the code: the session's other folders (#229)
-            by_session = self.store.earlier_runs_in_session(job.session, script_name(job.argv), now - SESSION_RUNS_AGE, limit=6)
-        runs, req, said = by_script or by_command or by_session, job.request, []
-        elsewhere = bool(by_session)  # its advice says where they ran and which jobs they were (#389)
-        last = (by_command or by_script)[:1]
+        last = (self.store.earlier_runs(job.cwd, job.argv, limit=1)
+                or (self.store.earlier_runs_of_script(job.cwd, script, limit=1) if script else []))  # fmt: skip
+        # No run here: a fresh copy of the code, so the advice is from the session's other folders (#229), and says
+        # where they ran and which jobs they were (#389).
+        elsewhere = bool(script) and not last
+
+        def newest(keep, limit: int = 6) -> list[Job]:
+            """The newest runs `keep` accepts, of those this advice speaks of: the script's here, or the command's."""
+            if elsewhere:
+                since = now - SESSION_RUNS_AGE
+                return self.store.earlier_runs_in_session(job.session, script_name(job.argv), since, limit=limit, keep=keep)
+            if script:
+                return self.store.earlier_runs_of_script(job.cwd, script, limit=limit, keep=keep)
+            return self.store.earlier_runs(job.cwd, job.argv, limit=limit, keep=keep)
+
+        req, said = job.request, []
         if last and last[0].state == State.FAILED and (last[0].reason or "").startswith("killed: went over its"):
             limit = max(last[0].request.mem, last[0].ram_limit or 0, last[0].hard_limit or 0)
             if req.mem <= limit:
@@ -1985,7 +1994,8 @@ class Daemon:
         if req.gpus:
             # What dibs plans it at, from the runs it plans from: the command's own before the script's (#405).
             planned = job.history_vram or 0
-            used = [r for r in runs if r.peak_vram is not None and r.request.gpus]
+            # A run that showed no GPU use says the script needs none only when it finished (#406).
+            used = newest(lambda r: r.request.gpus and r.peak_vram is not None and (r.peak_vram or r.state == State.DONE))
             vram = [r.peak_vram for r in used]
             if len(vram) >= ADVISE_RUNS and max(vram) < req.vram / 4:
                 of = name + (_elsewhere([r.id for r in used]) if elsewhere else "")  # runs to name: here only (#396)
@@ -1998,15 +2008,15 @@ class Daemon:
                 elif max(vram):
                     # Never an ask below the smallest one a run finished with: a job that sizes its work from DIBS_VRAM
                     # plans for less when given less, and fails short of it. None finished: no ask shown to work (#398).
-                    least = min((r.request.vram for r in runs if r.state == State.DONE and r.request.gpus), default=None)
+                    least = min((r.request.vram for r in used if r.state == State.DONE and r.request.gpus), default=None)
                     ask = max(suggest_size(max(vram)), least or 0)
                     if least is not None and planned <= ask < req.vram:
                         line = (f"The last {len(vram)} runs of {of} held at most {format_size(max(vram))} of GPU memory, "
                                 f"and job {job.id} asks for {format_size(req.vram)}: --vram {format_size(ask)}"
                                 + (", the smallest ask they finished with," if ask > suggest_size(max(vram)) else "")
                                 + " would do.")  # fmt: skip
-                        failed = [r for r in runs if r.state == State.FAILED and r.request.gpus and r.request.vram < least
-                                  and r.started is not None and r.ended is not None]  # fmt: skip
+                        failed = newest(lambda r: r.state == State.FAILED and r.request.gpus and r.request.vram < least
+                                        and r.started is not None and r.ended is not None, limit=1)  # fmt: skip
                         if failed:  # the newest of the runs at a smaller ask, which failed
                             f = failed[0]
                             line += (f" Job {f.id}, at {format_size(f.request.vram)}, failed after "
@@ -2031,9 +2041,9 @@ class Daemon:
                     said.append(("vram_low", f"Job {job.id} asks for {format_size(req.vram)} of GPU memory, and the "
                                  f"{held} {format_size(planned)}: dibs plans it at that until it shows its own use, "
                                  f"and --vram {self._vram_text(suggest_size(planned))} would ask for it."))  # fmt: skip
-        done = [r for r in runs if r.state == State.DONE and r.started is not None and r.ended is not None]
+        done = newest(lambda r: r.state == State.DONE and r.started is not None and r.ended is not None, limit=ADVISE_RUNS)
         if len(done) >= ADVISE_RUNS:
-            took = [r.ended - r.started - (r.asleep or 0.0) for r in done[:ADVISE_RUNS]]
+            took = [r.ended - r.started - (r.asleep or 0.0) for r in done]
             ratios = sorted(t / r.request.time for t, r in zip(took, done) if r.request.time)
             done_median = ratios[len(ratios) // 2] if ratios else 1.0
             # With every other run that went past its estimate, however it ended or if it still runs (#387).
@@ -2041,10 +2051,10 @@ class Daemon:
             over = [(r, t) for r, t in self._past_estimates(job, elsewhere, now) if r.id not in counted]
             ratios = sorted(ratios + [t / r.request.time for r, t in over])
             median = ratios[len(ratios) // 2] if ratios else 1.0
-            estimates = sorted({r.request.time for r in done[:ADVISE_RUNS]})
+            estimates = sorted({r.request.time for r in done})
             est = format_duration(estimates[0]) + (f"-{format_duration(estimates[-1])}" if len(estimates) > 1 else "")
             times = ", ".join(format_duration(t) for t in took)
-            of = name + (_elsewhere([r.id for r in done[:ADVISE_RUNS]]) if elsewhere else "")
+            of = name + (_elsewhere([r.id for r in done]) if elsewhere else "")
             if median < 0.25:
                 said.append(("estimate", f"The last {len(took)} runs of {of} took {times}, against {est} estimates: "
                              "a closer --time gets its jobs started sooner."))  # fmt: skip
@@ -2961,18 +2971,27 @@ class Daemon:
         needs (#280), so a run cancelled after two minutes above half the request holds the advice back (#351), and
         so does a try with less that failed at start (#420). Each kind at most once an hour per script."""
         script = script_of(job.argv)
-        recent = (self.store.earlier_runs_of_script(job.cwd, script, limit=OVER_ASK_LOOK) if script
-                  else self.store.earlier_runs(job.cwd, job.argv, limit=OVER_ASK_LOOK))  # fmt: skip
-        runs = [job, *(r for r in recent[:ADVISE_RUNS] if r.id != job.id and r.state == State.DONE
-                       and r.started is not None and r.ended is not None)][:ADVISE_RUNS]  # fmt: skip
+
+        def done(r: Job) -> bool:
+            return r.state == State.DONE and r.started is not None and r.ended is not None
+
+        def before(keep) -> list[Job]:
+            """This job, and the newest other runs of its script that `keep` accepts, ADVISE_RUNS in all."""
+            def wanted(r: Job) -> bool:
+                return r.id != job.id and keep(r)
+
+            others = (self.store.earlier_runs_of_script(job.cwd, script, limit=ADVISE_RUNS - 1, keep=wanted) if script
+                      else self.store.earlier_runs(job.cwd, job.argv, limit=ADVISE_RUNS - 1, keep=wanted))  # fmt: skip
+            return [job, *others]
+
+        runs = before(done)
         if len(runs) < OVER_ASK_RUNS:
             return
         req, said = job.request, []
         name = script_name(job.argv) or os.path.basename(job.argv[0])
         # What it held in swap counts: its --mem holds that too (#257), and pages moved there under pressure
-        # aren't in its RAM peak. Its newest runs that show what it needs, looked for past failed starts (#351).
-        counted = {r.id for r in runs}
-        shown = [job, *(r for r in recent if r.id != job.id and (r.id in counted or _shows_ram(r)))][:ADVISE_RUNS]
+        # aren't in its RAM peak. Its newest runs that show what it needs, looked for past failed starts (#351, #406).
+        shown = before(lambda r: done(r) or _shows_ram(r))
         peaks = [None if r.peak_mem is None else r.peak_mem + (r.peak_swap or 0) for r in shown]
         if None not in peaks and max(peaks) < req.mem / 2 and req.mem - max(peaks) >= GiB and not self._tried_less(job):
             said.append(("ram_over", f"Job {job.id} ({job.title or job.name}) peaked at {format_size(peaks[0])} of the "

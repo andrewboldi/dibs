@@ -599,3 +599,41 @@ def test_a_job_knows_the_longest_earlier_run_of_its_script_with_its_estimate(mak
     fewer = submit(d, tmp_path, [PY, str(script), "9"], time_=1200.0)  # only 2 runs with this estimate
     assert job(d, fewer).history_longest is None
     run_until(d, lambda: finished(d, new) and finished(d, fewer))
+
+
+def _burst(d, tmp_path, script, *, start=1_100_000.0, **fields):
+    """18 newer runs of `script` that failed within 2 s or were canceled, none of which showed GPU use (#406)."""
+    request = {"gpus": 1, "vram": 2 * GiB}
+    _runs(d, tmp_path, script, 9, request=request, peak_vram=0, peak_mem=60 * MiB, ran=2.0, state=State.FAILED,
+          start=start, **fields)  # fmt: skip
+    _runs(d, tmp_path, script, 9, request=request, peak_vram=None, peak_mem=60 * MiB, ran=1.0, state=State.CANCELLED,
+          start=start + 20_000, **fields)  # fmt: skip
+
+
+@pytest.mark.parametrize("args", [None, ["9"]], ids=["the script's", "the command's"])
+def test_a_burst_of_runs_that_failed_at_once_doesnt_erase_what_the_runs_before_held(make_daemon, tmp_path, args):
+    # #406: a batch's first 18 jobs failed within 2 s each or were canceled. They were the script's newest finished
+    # runs, so its next jobs were planned as if it had never run, though its runs had held 6.04G.
+    d = make_daemon()
+    script = _script(tmp_path)
+    held = int(6.04 * GiB)
+    _runs(d, tmp_path, script, 5, args=args, request={"gpus": 1, "vram": 7 * GiB}, peak_vram=held, peak_mem=3 * GiB)
+    _burst(d, tmp_path, script, args=args)
+    new = submit(d, tmp_path, [PY, str(script), "9"], vram=2 * GiB, mem=4 * GiB, time_=600.0, session="s1")
+    assert job(d, new).history_vram == held
+    assert job(d, new).history_mem == 3 * GiB  # its RAM history reads back the same way
+    assert job(d, new).history_longest == 480.0  # and how long runs with its estimate took
+    run_until(d, lambda: finished(d, new))
+
+
+def test_advice_reads_past_a_burst_of_runs_that_failed_at_once(make_daemon, tmp_path):
+    # #406: the advice read the script's 6 newest runs, of any kind, and only then kept those it could use.
+    d = make_daemon()
+    script = _script(tmp_path)
+    _runs(d, tmp_path, script, 5, request={"gpus": 1, "vram": 2 * GiB}, peak_vram=200 * MiB, ran=30.0)
+    _burst(d, tmp_path, script)
+    new = submit(d, tmp_path, [PY, str(script), "9"], vram=8 * GiB, session="s1")
+    told = " | ".join(_advice(d))
+    assert "The last 5 runs of train.py held at most 200M of GPU memory" in told
+    assert "The last 5 runs of train.py took 30s, 30s, 30s, 30s, 30s, against 10m estimates" in told
+    run_until(d, lambda: finished(d, new))
