@@ -16,6 +16,16 @@ from dibs.units import GiB
 
 FAKES = Path(__file__).parent / "fakes"
 FAKE_GPU = Gpu(0, "GPU-fake-0", "Fake GPU", 8 * GiB)
+SLOW_TICK = float(os.environ.get("DIBS_TEST_SLOW_TICK") or 0)  # seconds each daemon tick waits first (#427)
+
+
+@pytest.fixture(autouse=True)
+def _slow_ticks(monkeypatch):
+    """With DIBS_TEST_SLOW_TICK set, every daemon tick first waits that long, as on a slow CI runner, where a test's
+    real processes get further between ticks. It shows the tests that pass only on a fast machine (#427)."""
+    if SLOW_TICK:
+        tick = Daemon.tick
+        monkeypatch.setattr(Daemon, "tick", lambda self, *a, **k: (time.sleep(SLOW_TICK), tick(self, *a, **k))[1])
 
 
 @pytest.fixture(autouse=True)
@@ -146,7 +156,7 @@ def daemon(make_daemon):
 
 
 def run_until(daemon, predicate, timeout=10.0):
-    deadline = time.time() + timeout
+    deadline = time.time() + timeout * (1 + SLOW_TICK / 0.05)  # as many ticks with slow ticks as without
     while time.time() < deadline:
         daemon.tick()
         value = predicate()

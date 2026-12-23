@@ -210,7 +210,10 @@ def test_a_machine_short_of_memory_stops_the_newest_borrower_not_a_job_at_its_li
     # machine is taking its pages. The relief stops B, which started on A's unused RAM; A runs on.
     d, a, b, go, hogs = _packed(make_daemon, tmp_path, monkeypatch, a_ram=12 * GiB, a_swap=GiB, a_stall=60.0,
                                 a_pressing=False, swap_free=10 * GiB, pressure=60.0)  # fmt: skip
-    assert job(d, b).stop_reason == "stopped to give back borrowed RAM: the machine was short of memory"
+    j, gave_back = job(d, b), "stopped to give back borrowed RAM: the machine was short of memory"
+    # On a slow runner, dibs may already have seen B exit and queued it again: its try then says why (#427).
+    assert (j.stop_reason or (j.attempts[-1]["reason"] if j.attempts else None)) in (
+        gave_back, gave_back + "; retrying without borrowing")  # fmt: skip
     assert job(d, a).stop_requested is None and hogs == []
     go.touch()
 

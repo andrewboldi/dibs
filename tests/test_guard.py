@@ -367,12 +367,18 @@ def test_a_job_stopped_for_vram_is_retried_with_the_advised_size(world, tmp_path
     # Issue #84: dibs runs a job stopped for going over its VRAM reservation again, at the size the
     # stop advises, with the same id and place in line, so its agent needn't work out what happened.
     d, backend = world()
-    _neighbour(d, tmp_path, 2 * GiB, [PY, "-c", "import time; time.sleep(2)"])  # leaves soon after the stop
-    job_id = _gpu_job(d, tmp_path, 6 * GiB, [PY, "-c", "import time; time.sleep(1.5)"], retry=True)
+    # The neighbor stays until the stop and then leaves; the first try runs until dibs stops it, and the retry
+    # ends at once. Processes that ended by themselves after a second or two could be gone before a slow
+    # runner's ticks got to them (#427).
+    go, tried = tmp_path / "go", str(tmp_path / "tried")
+    _neighbour(d, tmp_path, 2 * GiB, [PY, "-c", f"import os, time\nwhile not os.path.exists({str(go)!r}): time.sleep(0.02)"])
+    job_id = _gpu_job(d, tmp_path, 6 * GiB, [PY, "-c", f"import os, time\nif not os.path.exists({tried!r}):\n"
+                                                    f"    open({tried!r}, 'w').close()\n    time.sleep(60)"], retry=True)  # fmt: skip
     tag = d.store.get_job(job_id).tag
     backend.procs = [GpuProcess(_job_python_pid(d, job_id), 0, 6 * GiB + MiB)]
     run_until(d, lambda: d.store.get_job(job_id).attempts)
     backend.procs = []
+    go.touch()  # the neighbor leaves, so the retry can have the whole card
     run_until(d, lambda: d.store.get_job(job_id).state == State.DONE)
     j = d.store.get_job(job_id)
     assert (j.request.vram, j.tag) == (8 * GiB, tag)
