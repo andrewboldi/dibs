@@ -91,6 +91,8 @@ call. Read them, and don't filter them out of dibs's output.
 - `--time DURATION`: your honest estimate, like 90s, 20m or 1h30m. It only decides the order:
   shorter jobs go first, and once a job's place in line comes due (at the default priority, after
   waiting its estimate) newer jobs can't pass it. Nothing is ever stopped for running longer than its estimate.
+  How long your jobs really ran counts too: after jobs run past their estimates, your waiting jobs go
+  later in line, and after jobs finish well under them, earlier (up to an hour, over the last day).
   `dibs submit` tells you when your session's recent jobs ran well under or over their estimates.
 - `--priority N`: 1 to 10, default 5. A higher priority makes the job count as shorter in line, so
   it goes ahead sooner, including ahead of your own waiting jobs of lower priority (that part is

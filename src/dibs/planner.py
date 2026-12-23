@@ -40,6 +40,7 @@ class Queued:
     submitted: float
     asked_vram: int | None = None  # what it asks for, when it's planned at more: its earlier runs held more (#183)
     held_by: tuple[int, str] | None = None  # the run in another folder that held that much, and its script (#389)
+    line: float = 0.0  # its place before its session's run times moved it (#385): the order when tags tie
 
 
 @dataclass(frozen=True)
@@ -225,7 +226,7 @@ def plan(
             blocker = r.job_id
     whole = (len(cpu_set), usable_vram)
 
-    order = sorted(queued, key=lambda q: (q.tag, q.submitted, q.job_id))
+    order = sorted(queued, key=lambda q: (q.tag, q.line, q.submitted, q.job_id))
     placed: dict[int, tuple[float, float, tuple[int, ...]]] = {}
     starts: list[Start] = []
     for q in order:

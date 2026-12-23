@@ -185,3 +185,24 @@ Limits are raised with `systemctl --user set-property --runtime`, which a system
 never lowered during a run; a retry starts again from the reservation. A grown job gets the
 borrowers' OOM score. With no room, a job meets its limit as before, and a kill at a raised limit
 says what it reached and reserved. Only the reservation is promised, and agents are told so.
+
+## 17. Count how long a session's jobs really ran
+
+A short estimate moved a job ahead and cost nothing if the job then ran long, and a session that
+overestimated waited longer and got nothing back. The maintainer picked the fix (#385). Each session
+has a balance, worked out afresh from its jobs every time places are read, so nothing is stored:
+
+- Debt: each job running, or ended in the last 24 hours however it ended, counts its run time past
+  its estimate. A running job's debt grows as it runs.
+- Credit: each job that finished well in the last 24 hours counts its estimate less its run time, but
+  no more than its run time.
+- The balance is debt less credit, at most 60 minutes each way. Run times leave out time asleep.
+
+Every waiting job of the session takes its place later by the balance (earlier when it is negative),
+not only its next job, so no job waits alone for what its siblings ran up (#317). The place kept with
+the job doesn't change; the balance is added when the plan is made. No job goes ahead of its own
+submit, and the session's jobs keep the order their places put them in. Priority debt and credit
+(section 5) are as before; whether a boost passed another session's job is judged with balances in.
+
+A job's place can therefore move back after it came due, by at most an hour, while its session's
+running jobs go past their estimates.
