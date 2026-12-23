@@ -27,6 +27,7 @@ WHY = {
     "preexisting": "already running when the guard started",
     "inherited": "started by work that was already running when the guard started",
     "warn": "warn mode",
+    "off": "the guard is off",
 }
 
 
@@ -35,7 +36,7 @@ class Verdict:
     pid: int
     gpu_index: int
     used: int | None
-    kind: str  # job, stop, warn, allowed, allowed-folder, desktop, other-user, other-dibs, preexisting, inherited
+    kind: str  # job, stop, warn, allowed, allowed-folder, desktop, other-user, other-dibs, preexisting, inherited, off
     job_id: int | None
 
 
@@ -112,8 +113,6 @@ def classify(
         if p.pid in job_of_pid:
             verdicts.append(Verdict(p.pid, p.gpu_index, p.used, "job", job_of_pid[p.pid]))
             continue
-        if mode == "off":
-            continue
         kind = _judge(p.pid, mode, allow, since, my_uid, parents, instance, desktop, folders)
         if kind is not None:
             verdicts.append(Verdict(p.pid, p.gpu_index, p.used, kind, None))
@@ -125,11 +124,13 @@ def _judge(
     parents: Collection[tuple[int, int]], instance: str, desktop: bool, folders: Sequence[str],
 ) -> str | None:  # fmt: skip
     """What to do about a process outside dibs: "stop", "warn", or why it's left alone (a WHY key);
-    None if it's gone."""
+    None if it's gone. With the guard off, everything outside dibs is left alone, but still counted (#384)."""
     owner = procs.uid(pid)
     started = procs.start_time(pid)
     if owner is None or started is None:
         return None
+    if mode == "off":
+        return "off"
     if owner != my_uid:
         return "other-user"
     if _other_dibs_job(pid, instance):

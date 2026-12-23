@@ -73,6 +73,14 @@ dibs follows its processes back to the job's shim. The job's `--mem` doesn't hol
 and its session is told once (#265). A job that doesn't fit beside it waits with a reason like
 `needs 12G RAM (10G free, 6G in use outside dibs)`.
 
+**GPU memory other programs hold.** A program outside dibs that dibs won't stop keeps its GPU memory,
+so dibs doesn't hand that out either: a job that doesn't fit beside it on a GPU waits, with a reason
+like `needs 6G VRAM (4.6G free, 3.4G in use outside dibs)`. With `guard = "off"` or `"warn"` that's
+every program outside dibs; with the guard on, the ones it leaves alone (above). A program the guard is
+about to stop isn't counted. As with RAM, dibs plans with the most held over the last 30 seconds, and
+takes it first from any memory `vram` keeps back from jobs. In every mode, `dibs top` and `dibs queue`
+show what's used outside dibs, and a job may borrow only what those programs leave.
+
 **Timing runs.** `--exclusive` gives a job the machine to itself, for benchmarks: it waits until no
 other job is running, and no job starts beside it. It is still pinned to its own `--cpus` and sees
 only its own GPUs; in the plan it holds everything.
@@ -132,7 +140,8 @@ app that doesn't host a shell: terminals and editors with a built-in terminal, w
 are still policed, and so is a process an agent detached with `nohup` or `setsid`, which keeps its
 terminal's scope. `guard_desktop = false` polices desktop programs too. On AMD machines it only looks at processes with the ROCm compute device
 (`/dev/kfd`) open, so a desktop's graphics clients are never touched. `guard = "warn"` only lists
-offenders; `guard = "off"` turns it off.
+offenders; `guard = "off"` turns stopping off. In either, and for what it leaves alone, GPU memory used
+outside dibs is still counted (above).
 
 **Folders left alone.** `guard_allow_folders` exempts a project by where it runs, such as one that
 drives hardware in real time and can't wait in line. A program whose working folder is inside a listed
@@ -226,7 +235,7 @@ mem = "24G"          # and at most this much RAM
 gpus = [0]           # manage only these GPUs
 vram = "7.5G"        # at most this much VRAM per GPU
 guard = "all"        # "all" stops GPU processes outside dibs, and the largest program outside dibs
-                     # when memory runs short; "warn" only lists them, "off"
+                     # when memory runs short; "warn" only lists them, "off" stops nothing
 guard_allow = ["ollama"]
 guard_allow_folders = ["~/robot"]  # leave alone programs working here, and what they start
 guard_desktop = true # leave alone GPU programs launched from the desktop (not terminals or editors)

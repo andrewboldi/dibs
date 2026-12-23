@@ -149,12 +149,20 @@ def _sizing(job: dict) -> str:
     return f"{fact} would do."
 
 
+def _waits_outside(job: dict) -> bool:
+    """Whether a queued job with no predicted start only waits for programs outside dibs to free RAM or GPU
+    memory (#384): it can run here."""
+    return "outside dibs" in job.get("waiting_for", "")
+
+
 def render_submit(job: dict, now: float) -> str:
     name, job_id = f"Job {job['id']} ({job['name']})", job["id"]
     if job["state"] == "running":
         head = f"{name} started.{_sizing(job)}"
     elif job["state"] == "queued" and job.get("held"):  # #342
         head = f"{name} queued, {_held(job, now)}. It keeps its place."
+    elif job["state"] == "queued" and job.get("predicted_start") is None and _waits_outside(job):
+        head = f"{name} queued, with no start time until programs outside dibs free memory: {job['waiting_for']}"
     elif job["state"] == "queued" and job.get("predicted_start") is None:
         head = f"{name} queued, but it can't run on this machine as it is: {job['waiting_for']}"
     elif job["state"] == "queued":
@@ -206,7 +214,8 @@ def _when_cell(job: dict, now: float) -> str:
         if job.get("held"):  # #342
             return f"held until {clock(job['held']['until'], now)}"
         if job.get("predicted_start") is None:
-            return f"can't run here: {job['waiting_for']}"
+            said = "waits" if _waits_outside(job) else "can't run here"
+            return f"{said}: {job['waiting_for']}"
         if job["predicted_start"] <= now + 0.5:
             return "starting"
         cell = f"starts {_after(job['after']) if job.get('after') else when(job['predicted_start'], now)}"
@@ -325,7 +334,7 @@ def render_show(job: dict, now: float) -> str:
         if job.get("held"):  # #342
             rows.append(("waiting", _held(job, now)))
         elif job.get("predicted_start") is None:
-            rows.append(("can't run", job["waiting_for"]))
+            rows.append(("waits" if _waits_outside(job) else "can't run", job["waiting_for"]))
         else:
             if job.get("after"):
                 rows.append(("expected", f"start {_after(job['after'])}"))

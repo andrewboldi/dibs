@@ -29,7 +29,7 @@ from pathlib import Path
 from dibs import __version__, build_id, guard, launcher, procs, snapshot
 from dibs.agents import PANE_SCOPES
 from dibs.gpu import GpuBackend, NvmlBackend, open_backend
-from dibs.machine import Config, ConfigError, build_capacity, detect_cpus, detect_mem, load_config
+from dibs.machine import Config, ConfigError, build_capacity, detect_cpus, detect_mem, load_config, nominal_vram
 from dibs.model import (
     CREDIT_MAX,
     GPU_IDLE_AFTER,
@@ -425,6 +425,10 @@ class Daemon:
         self._outside_cpu: float | None = None
         self._shown_outside_mem = 0
         self._outside_vram: dict[str, int] = {}
+        # (time, GPU index -> memory) held by programs outside dibs that it won't stop, for the planner
+        # (#384), and each GPU's own size, which may be more than what dibs hands out.
+        self._kept_vram: deque[tuple[float, dict[int, int]]] = deque()
+        self._gpu_size = {g.index: nominal_vram(g.vram) for g in backend.list_gpus()}
         self._load: deque[tuple[float, float, float]] = deque()  # (time, machine busy core-seconds, time asleep)
         self._display_failed: set[str] = set()  # display-only watchers that raised, logged once each
         self._places: dict[str, str] = {}  # folder -> the git working tree around it, or itself (#221)
@@ -1147,6 +1151,7 @@ class Daemon:
             now,
             outside_mem=outside_mem,
             outside_top=(lambda h: (h[0]["name"], h[0]["ram"]) if h else None)(self._ram_holders(now)[0]),
+            outside_vram=self._planned_outside_vram(),
         )
         return current, running, queued
 
@@ -1299,6 +1304,20 @@ class Daemon:
             return 0
         total = self._outside[-1][2]
         return max(0, max(outside for _, outside, _ in self._outside) - (total - self.capacity.mem))
+
+    def _note_kept_vram(self, now: float, held: dict[int, int]) -> None:
+        self._kept_vram.append((now, held))
+        while len(self._kept_vram) > 1 and self._kept_vram[0][0] < now - OUTSIDE_WINDOW:
+            self._kept_vram.popleft()
+
+    def _planned_outside_vram(self) -> dict[int, int]:
+        """GPU memory held outside dibs, by programs it won't stop, that eats into what dibs hands out on
+        each GPU (#384): like RAM, its peak over the last OUTSIDE_WINDOW seconds."""
+        planned = {}
+        for g in self.capacity.gpus:
+            peak = max((held.get(g.index, 0) for _, held in self._kept_vram), default=0)
+            planned[g.index] = max(0, peak - (self._gpu_size.get(g.index, g.vram) - g.vram))
+        return planned
 
     def schedule(self) -> None:
         """Start every queued job the plan says can start now: none while jobs are paused for a sleep, whose
@@ -2668,7 +2687,8 @@ class Daemon:
             elif now - job.gpu_idle_since >= IDLE_AFTER and (job.gpu_idle_told is None or now - job.gpu_idle_told >= IDLE_TELL_EVERY):
                 if waiting is None:
                     current, _, _ = self._plan(now)
-                    waiting = sum(1 for p in current.predictions.values() if {"VRAM", "GPUs"} & set(p.lacks))
+                    waiting = sum(1 for p in current.predictions.values()
+                                  if p.start is not None and {"VRAM", "GPUs"} & set(p.lacks))  # fmt: skip
                 if waiting:
                     job.gpu_idle_told = now
                     message = _idle_message(job, now, waiting, by_ask)
@@ -2749,6 +2769,7 @@ class Daemon:
                 self.suspend.tick({})  # no job holds GPU memory: no sleep waits on dibs (#293)
             self.outside = []
             self._outside_vram = {}
+            self._note_kept_vram(now, {})
             self._watch_idle(now, {j.id: j for j in self.store.jobs([State.RUNNING])}, {})
             return
         visible = seen is not None
@@ -2798,10 +2819,14 @@ class Daemon:
         # dibs uses (#88); it's stopped only when it reaches into theirs. A job holds its reservation,
         # or more while it borrows.
         outside_use: dict[int, int] = {}
+        kept: dict[int, int] = {}  # of that, what stays: the guard won't stop its programs (#384)
         for v in verdicts:
             if v.kind != "job" and v.used is not None:
                 outside_use[v.gpu_index] = outside_use.get(v.gpu_index, 0) + v.used
+                if v.kind != "stop":
+                    kept[v.gpu_index] = kept.get(v.gpu_index, 0) + v.used
         self._outside_vram = {str(g): used for g, used in outside_use.items() if used}
+        self._note_kept_vram(now, kept)
         capacity_of = {g.index: g.vram for g in self.capacity.gpus}
 
         def holds(j: Job, g: int) -> int:

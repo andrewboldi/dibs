@@ -154,6 +154,20 @@ def test_no_notice_while_nobody_waits_for_gpu_memory(make_daemon, tmp_path):
     _end(d, go, holder)
 
 
+def test_no_notice_while_the_only_jobs_waiting_cant_fit_beside_programs_outside_dibs(make_daemon, tmp_path):
+    # #384: the holder letting go wouldn't start them, so it isn't told that they wait for it.
+    d, now, go, holder, waiting = _idle_holder(make_daemon, tmp_path)
+    d.cancel([waiting])
+    d.backend.procs.append(GpuProcess(1, 0, int(3.4 * GiB)))  # another user's, so the guard leaves it
+    d._watch_gpus(now[0])
+    submit(d, tmp_path, _holding(tmp_path)[1], vram=6 * GiB, session="s2")
+    for _ in range(25):
+        d._watch_gpus(now[0])
+        now[0] += 30
+    assert _idle_notices(d, "s1", now[0]) == []
+    _end(d, go, holder)
+
+
 def test_per_process_use_tells_which_of_two_jobs_on_a_gpu_is_idle(make_daemon, tmp_path):
     d, now, go, holder, waiting = _idle_holder(make_daemon, tmp_path, held=3 * GiB)
     d.cancel([waiting])
