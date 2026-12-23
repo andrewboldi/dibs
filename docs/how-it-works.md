@@ -105,6 +105,17 @@ limit a step above its request, so a quick jump past the request isn't killed (#
 counts the request, so a job that starts later may reserve that RAM; if the first job then jumps into
 it, it counts at that limit from then on, and is the first given back when the machine runs short.
 
+**Asks that keep others waiting.** When a job has run 5 minutes, has held under half of the GPU
+memory or the RAM it asked for, and another job waits for that resource and would have enough of it
+free if the running job counted at what it has held, its session is told once: which jobs wait,
+what it asked for and held, and what `--vram` or `--mem` would size its next run (#361). A session
+gets one such notice per script and resource an hour at most. Nothing is stopped or resized.
+
+When a session's jobs of one script wait for GPU memory behind its own running jobs, and the
+script's last 3 or more finished runs held so little that two could share the card on smaller asks,
+the session is told the numbers instead, at most once an hour per script (#413). A job that sizes
+its work from `DIBS_VRAM` may need its ask, and the message says so.
+
 **RAM by use**, with `borrow_ram = true`. Each job keeps its own reservation as a hard cap. To let
 others use what sits idle, dibs plans with what a running job uses: the most it
 used over the last ten minutes, with no margin, never more than its limit (for ten minutes after dibs

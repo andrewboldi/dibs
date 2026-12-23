@@ -12,7 +12,7 @@ plan() is a pure function: same inputs, same plan; no clock, no I/O.
 import bisect
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from dibs.model import Capacity, Request, fits_machine
 from dibs.units import format_duration, format_size, format_size_against
@@ -70,6 +70,12 @@ class Plan:
     starts: list[Start]
     predictions: dict[int, Prediction]
     running_ends: dict[int, float]
+    # What's free now, after the jobs starting now; each running job's request as counted here; and what each
+    # waiting job needs free on each GPU: for telling what a smaller ask would let in (#361).
+    free_mem: int = 0
+    free_vram: dict[int, int] = field(default_factory=dict)  # by GPU index
+    counted: dict[int, Request] = field(default_factory=dict)  # by running job
+    need_vram: dict[int, dict[int, int]] = field(default_factory=dict)  # by waiting job, then GPU index
 
 
 def expected_end(job: Running, now: float) -> float:
@@ -283,7 +289,11 @@ def plan(
         after = (r.job_id, now - r.started - r.request.time, r.request.time) if r else None
         predictions[q.job_id] = Prediction(q.job_id, position, start, end, gpu_ids, reason, lacks, behind, after)
 
-    return Plan(starts, predictions, running_ends)
+    indexes = [g.index for g in capacity.gpus]
+    return Plan(
+        starts, predictions, running_ends, now_mem, dict(zip(indexes, now_vram)), {r.job_id: r.request for r in running},
+        {q.job_id: dict(zip(indexes, _needs(q.request, capacity, usable_vram))) for q in queued},
+    )  # fmt: skip
 
 
 def _reason(
