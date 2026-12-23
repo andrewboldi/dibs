@@ -8,7 +8,7 @@ import re
 import signal
 import stat
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 
 _CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 
@@ -83,14 +83,28 @@ def children_map() -> dict[int, list[int]]:
     return children
 
 
-def descendants(pid: int, cmap: dict[int, list[int]] | None = None) -> list[int]:
+def descendants(
+    pid: int, cmap: dict[int, list[int]] | None = None, keep: Callable[[int], bool] | None = None
+) -> list[int]:
+    """What the process started, and what that started. With keep, leaving out those it's true of, and
+    what they started."""
     cmap = children_map() if cmap is None else cmap
     found, todo = [], list(cmap.get(pid, []))
     while todo:
         child = todo.pop()
+        if keep is not None and keep(child):
+            continue
         found.append(child)
         todo.extend(cmap.get(child, []))
     return sorted(found)
+
+
+def cwd(pid: int) -> str | None:
+    """The process's working folder, or None if it can't be read (gone, or another user's)."""
+    try:
+        return os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return None
 
 
 def environ(pid: int) -> dict[str, str] | None:
@@ -613,8 +627,9 @@ def _signal(pid: int, sig: int) -> None:
         pass
 
 
-def stop_with_message(pids: Sequence[int], text: str | None) -> None:
-    """Kill these processes and everything they started, leaving text in their output.
+def stop_with_message(pids: Sequence[int], text: str | None, keep: Callable[[int], bool] | None = None) -> None:
+    """Kill these processes and everything they started, leaving text in their output. What keep is true
+    of, and what it started, is spared (#390).
 
     The text goes to a terminal before the kill, so it reads before the shell's next prompt, and
     to log files and pipes after it, so a dying process can't write over it.
@@ -625,7 +640,7 @@ def stop_with_message(pids: Sequence[int], text: str | None) -> None:
     """
     targets = set(pids)
     cmap = children_map()
-    targets |= {d for pid in pids for d in descendants(pid, cmap)}
+    targets |= {d for pid in pids for d in descendants(pid, cmap, keep)}
     if not any(tty(pid) for pid in targets):
         frozen: set[int] = set()
         while targets - frozen:
@@ -633,7 +648,7 @@ def stop_with_message(pids: Sequence[int], text: str | None) -> None:
                 _signal(pid, signal.SIGSTOP)
                 frozen.add(pid)
             cmap = children_map()
-            targets |= {d for pid in frozen for d in descendants(pid, cmap)}
+            targets |= {d for pid in frozen for d in descendants(pid, cmap, keep)}
     fds = _open_outputs(sorted(targets)) if text else []
     message = ("\n" + (text or "").rstrip("\n") + "\n").encode()
     ttys = {fd for fd in fds if os.isatty(fd)}
@@ -645,7 +660,7 @@ def stop_with_message(pids: Sequence[int], text: str | None) -> None:
             _signal(pid, signal.SIGKILL)
             killed.add(pid)
         cmap = children_map()
-        more = {d for pid in killed for d in descendants(pid, cmap)} - killed
+        more = {d for pid in killed for d in descendants(pid, cmap, keep)} - killed
         if not more:
             break
         targets |= more

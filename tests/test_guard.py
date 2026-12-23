@@ -13,7 +13,7 @@ from dibs import guard, launcher, procs
 from dibs.gpu import GpuProcess
 from dibs.machine import Config
 from dibs.model import Gpu, State
-from dibs.render import render_queue
+from dibs.render import render_queue, render_show, render_submit
 from dibs.units import GiB, MiB
 
 PY = sys.executable
@@ -251,12 +251,12 @@ def test_warn_mode_reports_only(world, spawned):
     assert d.store.events(0) == []
 
 
-def test_off_mode_ignores(world, spawned):
+def test_off_mode_stops_nothing(world, spawned):
     d, backend = world(Config(guard="off"))
     p = spawned(["sleep", "60"])
     backend.procs = [GpuProcess(p.pid, 0, GiB)]
     d.tick()
-    assert procs.alive(p.pid) and outside(d) == {}
+    assert procs.alive(p.pid) and d.store.events(0) == []
 
 
 def test_unmanaged_gpu_is_not_policed(world, spawned):
@@ -1083,3 +1083,287 @@ def test_a_job_that_reserved_vram_and_never_used_the_gpu_records_a_peak_of_zero(
     job_id = resp["job"]["id"]
     run_until(d, lambda: d.store.get_job(job_id).state == State.DONE)
     assert d.store.get_job(job_id).peak_vram == (None if blind else 0)
+
+
+# Folders the guard leaves alone (#390) ----------------------------------------------------------
+
+
+@pytest.fixture
+def folders(tmp_path):
+    """A folder on the guard's allow list, and one that isn't."""
+    allowed, other = tmp_path / "allowed", tmp_path / "other"
+    (allowed / "deep").mkdir(parents=True)
+    other.mkdir()
+    return allowed, other
+
+
+def _allowing(folder, **kw):
+    return Config(guard_allow_folders=(os.path.realpath(folder),), **kw)
+
+
+def _child_running(parent, argv0=PY):
+    child = wait_for(lambda: next(iter(procs.descendants(parent)), None))
+    exec_done(child, argv0)
+    return child
+
+
+def test_a_gpu_program_in_an_allowed_folder_is_left_alone(world, spawned, folders):
+    allowed, other = folders
+    d, backend = world(_allowing(allowed))
+    inside = spawned(SLEEPER, cwd=allowed / "deep", stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    elsewhere = spawned(SLEEPER, cwd=other)
+    backend.procs = [GpuProcess(inside.pid, 0, GiB), GpuProcess(elsewhere.pid, 0, GiB)]
+    d.tick()
+    assert elsewhere.wait(timeout=5) == -9
+    assert procs.alive(inside.pid) and outside(d)[inside.pid] == "in an allowed folder"
+    assert [(e["kind"], e["pid"]) for e in d.store.events(0)] == [("stop", elsewhere.pid)]
+
+
+def test_what_an_allowed_program_started_is_left_alone_after_it_changed_folder(world, spawned, folders):
+    allowed, other = folders
+    d, backend = world(_allowing(allowed))
+    script = f"(cd {shlex.quote(str(other))} && exec {shlex.join(SLEEPER)}); true"
+    shell = spawned(["sh", "-c", script], cwd=allowed)
+    child = _child_running(shell.pid)
+    backend.procs = [GpuProcess(child, 0, GiB)]
+    d.tick()
+    assert procs.alive(child) and outside(d) == {child: "in an allowed folder"}
+    procs.stop_with_message([shell.pid], None)
+
+
+def test_the_folder_of_the_terminal_itself_does_not_cover_its_panes(world, spawned, folders):
+    # A tmux server or terminal started in an allowed folder starts every pane: its folder isn't theirs.
+    allowed, other = folders
+    d, backend = world(_allowing(allowed))
+    terminal = (
+        "import os, sys, time\n"
+        "pid, fd = os.forkpty()\n"
+        f"if not pid:\n    os.chdir({str(other)!r})\n    os.execv(sys.executable, {SLEEPER!r})\n"
+        "time.sleep(60)\n"
+    )
+    server = spawned([PY, "-c", terminal], cwd=allowed)
+    pane = _child_running(server.pid)
+    backend.procs = [GpuProcess(pane, 0, GiB)]
+    d.tick()
+    wait_for(lambda: not procs.alive(pane))
+
+
+def test_stopping_a_program_spares_what_it_started_in_an_allowed_folder(world, spawned, folders):
+    allowed, other = folders
+    d, backend = world(_allowing(allowed))
+    script = f"(cd {shlex.quote(str(allowed))} && exec {shlex.join(SLEEPER)}) ; true"
+    shell = spawned(["sh", "-c", script], cwd=other, start_new_session=True)
+    child = _child_running(shell.pid)
+    backend.procs = [GpuProcess(shell.pid, 0, GiB)]
+    d.tick()
+    assert shell.wait(timeout=5) == -9
+    assert procs.alive(child) and procs.state(child) != "T"
+    os.kill(child, 9)
+
+
+def test_the_ram_guard_stops_the_largest_program_outside_the_allowed_folders(short_world, spawned, folders):
+    allowed, other = folders
+    d, state, run, place = short_world(_allowing(allowed))
+    inside = spawned(SLEEPER, env=CLEAN_ENV, cwd=allowed)
+    elsewhere = spawned(SLEEPER, env=CLEAN_ENV, cwd=other)
+    place(inside.pid), place(elsewhere.pid)
+    state["programs"] = [(inside.pid, 9 * GiB), (elsewhere.pid, 3 * GiB)]
+    run(18)
+    assert elsewhere.wait(timeout=5) == -9 and procs.alive(inside.pid)
+
+
+@pytest.mark.parametrize("mode", ["all", "off"])
+def test_no_heavy_work_notice_for_a_program_in_an_allowed_folder(
+    make_daemon, spawned, folders, tmp_path, monkeypatch, mode
+):
+    allowed, other = folders
+    state = {"now": time.time(), "usec": 0}
+    pane = "/app.slice/tmux-spawn-f3cc.scope"
+    d = make_daemon(config=_allowing(allowed, guard=mode), clock=lambda: state["now"],
+                    panes=lambda: {pane: state["usec"]})  # fmt: skip
+    scope = tmp_path / "cgroup" / pane.lstrip("/")
+    scope.mkdir(parents=True)
+    monkeypatch.setattr(procs, "CGROUP_ROOT", str(tmp_path / "cgroup"))
+    rates = {}
+    monkeypatch.setattr(procs, "cpu_rate", lambda pid: rates.get(pid, 0.0))
+    cores = len(d.capacity.cpus)
+
+    def busy_for(seconds):
+        for _ in range(seconds // 15):
+            state["now"] += 15
+            state["usec"] += int(15 * 1e6 * cores)
+            d.tick()
+
+    inside = spawned(SLEEPER, cwd=allowed, env=CLEAN_ENV)
+    (scope / "cgroup.procs").write_text(f"{inside.pid}\n")
+    rates[inside.pid] = cores
+    busy_for(180)
+    assert [e for e in d.store.events(0) if e["kind"] == "heavy"] == []
+    elsewhere = spawned(SLEEPER, cwd=other, env=CLEAN_ENV)
+    (scope / "cgroup.procs").write_text(f"{inside.pid}\n{elsewhere.pid}\n")
+    rates[elsewhere.pid] = cores / 2
+    busy_for(60)
+    [told] = [e for e in d.store.events(0) if e["kind"] == "heavy"]
+    # The allowed program's cores aren't counted as the other's.
+    assert told["pid"] == elsewhere.pid and f"about {max(1, round(cores / 2))} cores" in told["message"]
+
+
+# GPU memory held outside dibs (#384) ------------------------------------------------------------
+
+
+def _submit_gpu(d, tmp_path, vram, **request):
+    """A job asking for this much GPU memory, as its id."""
+    return submit(d, tmp_path, SLEEPER, vram=vram, **request)
+
+
+def test_with_the_guard_off_gpu_memory_outside_dibs_is_shown_and_planned_around(world, spawned, tmp_path):
+    d, backend = world(Config(guard="off"))
+    p = spawned(["sleep", "60"])
+    backend.procs = [GpuProcess(p.pid, 0, int(3.4 * GiB))]
+    d.tick()
+    assert outside(d) == {p.pid: "the guard is off"}
+    assert d.snapshot()["outside"]["vram"] == {"0": int(3.4 * GiB)}
+    assert "Outside dibs, left alone" in render_queue(d.snapshot(), color=False)
+    big = _submit_gpu(d, tmp_path, 6 * GiB)
+    small = _submit_gpu(d, tmp_path, 3 * GiB)
+    d.tick()
+    assert job(d, big).state == State.QUEUED and job(d, small).state == State.RUNNING
+    assert procs.alive(p.pid) and d.store.events(0) == []
+
+
+def test_a_job_that_cant_fit_beside_outside_gpu_memory_has_no_predicted_start(world, spawned, tmp_path):
+    d, backend = world(Config(guard="off"))
+    p = spawned(["sleep", "60"])
+    backend.procs = [GpuProcess(p.pid, 0, int(3.4 * GiB))]
+    d.tick()
+    big = _submit_gpu(d, tmp_path, 6 * GiB)
+    d.tick()
+    [view] = [j for j in d.snapshot()["jobs"] if j["id"] == big]
+    assert view["predicted_start"] is None
+    assert view["waiting_for"] == "needs 6G VRAM (4.6G free, 3.4G in use outside dibs)"
+    # It only has to wait, so it isn't told it can't run here.
+    said = render_submit(view, time.time())
+    assert "queued, with no start time until programs outside dibs free memory: needs 6G VRAM" in said
+    listed = render_queue(d.snapshot(), color=False)
+    assert "can't run" not in said + listed and "waits: needs 6G VRAM" in listed
+    backend.procs = []
+    p.kill()
+
+
+def test_with_the_guard_off_a_job_borrows_only_what_programs_outside_leave(world, spawned, tmp_path):
+    d, backend = world(Config(guard="off"))
+    p = spawned(["sleep", "60"])
+    job_id = _gpu_job(d, tmp_path, 3 * GiB, [PY, "-c", "import time; time.sleep(60)"], retry=False)
+    pid = _job_python_pid(d, job_id)
+    backend.procs = [GpuProcess(pid, 0, int(4.5 * GiB)), GpuProcess(p.pid, 0, int(3.4 * GiB))]
+    for _ in range(3):
+        d.tick()
+    assert d.store.get_job(job_id).state == State.RUNNING  # 4.6G is left beside the program
+    backend.procs = [GpuProcess(pid, 0, int(4.7 * GiB)), GpuProcess(p.pid, 0, int(3.4 * GiB))]
+    run_until(d, lambda: d.store.get_job(job_id).state == State.FAILED)
+    assert d.store.get_job(job_id).reason.startswith("stopped: used 4.7G VRAM on GPU 0, reserved 3G")
+
+
+@pytest.mark.parametrize("mode", ["all", "warn"])
+def test_gpu_memory_of_a_program_the_guard_leaves_alone_is_planned_around(world, spawned, folders, tmp_path, mode):
+    allowed, _ = folders
+    d, backend = world(_allowing(allowed, guard=mode))
+    p = spawned(SLEEPER, cwd=allowed)
+    backend.procs = [GpuProcess(p.pid, 0, int(3.4 * GiB))]
+    d.tick()
+    big = _submit_gpu(d, tmp_path, 6 * GiB)
+    d.tick()
+    assert job(d, big).state == State.QUEUED and procs.alive(p.pid)
+
+
+def test_gpu_memory_of_a_program_the_guard_stops_is_not_planned_around(world, spawned, folders, tmp_path):
+    allowed, other = folders
+    d, backend = world(_allowing(allowed))
+    p = spawned(SLEEPER, cwd=other)
+    backend.procs = [GpuProcess(p.pid, 0, int(3.4 * GiB))]
+    d.tick()
+    big = _submit_gpu(d, tmp_path, 6 * GiB)  # still listed by the driver: stopping it takes a moment
+    assert job(d, big).state == State.RUNNING
+
+
+def test_gpu_memory_outside_dibs_takes_first_from_what_dibs_doesnt_hand_out(make_daemon, spawned, tmp_path):
+    backend = FakeBackend()
+    d = make_daemon(config=Config(guard="off", vram=6 * GiB), cap=capacity(gpus=[Gpu(0, "GPU-fake-0", "Fake GPU", 6 * GiB)]),
+                    backend=backend)  # fmt: skip
+    p = spawned(["sleep", "60"])
+    backend.procs = [GpuProcess(p.pid, 0, 2 * GiB)]  # the 2G of the 8G card dibs leaves
+    d.tick()
+    whole = _submit_gpu(d, tmp_path, 6 * GiB)
+    assert job(d, whole).state == State.RUNNING
+
+
+def test_gpu_memory_a_program_outside_let_go_of_for_a_moment_stays_planned_around(make_daemon, spawned, tmp_path):
+    state = {"now": time.time()}
+    backend = FakeBackend()
+    d = make_daemon(config=Config(guard="off"), backend=backend, clock=lambda: state["now"])
+    p = spawned(["sleep", "60"])
+    backend.procs = [GpuProcess(p.pid, 0, int(3.4 * GiB))]
+    d.tick()
+    backend.procs = []
+    state["now"] += 5
+    d.tick()
+    big = _submit_gpu(d, tmp_path, 6 * GiB)
+    assert job(d, big).state == State.QUEUED
+    state["now"] += 31
+    d.tick()
+    assert job(d, big).state == State.RUNNING
+
+
+ALL_OF_GPU = "all of GPU 0 (7.6G, with 410M in use outside dibs)"  # dibs writes under 1G in MiB
+
+
+def _beside_a_program_dibs_wont_stop(world):
+    """An 8G card with another user's program, which the guard leaves alone, holding 0.4G of it."""
+    d, backend = world()
+    backend.procs = [GpuProcess(1, 0, int(0.4 * GiB))]
+    d.tick()
+    return d, backend
+
+
+def _view(d, job_id):
+    [view] = [j for j in d.snapshot()["jobs"] if j["id"] == job_id]
+    return view
+
+
+def test_a_job_asking_for_all_the_vram_gets_what_programs_dibs_wont_stop_leave(world, tmp_path):
+    # #384: it must not wait forever beside them: they're part of the machine, like the desktop.
+    d, _ = _beside_a_program_dibs_wont_stop(world)
+    echo = [PY, "-c", "import os, time; print(os.environ['DIBS_VRAM'], flush=True); time.sleep(60)"]
+    job_id = submit(d, tmp_path, echo, vram=8 * GiB)
+    j = job(d, job_id)
+    assert j.state == State.RUNNING and j.vram_beside == int(0.4 * GiB)
+    log_file = d.paths.job_dir(job_id) / "output.log"
+    wait_for(lambda: log_file.exists() and str(8 * GiB - int(0.4 * GiB)) in log_file.read_text())
+    view = _view(d, job_id)
+    assert f"It has {ALL_OF_GPU}." in render_submit(view, time.time())
+    assert ALL_OF_GPU in render_show(view, time.time())
+    assert "7.6G" in render_queue(d.snapshot(), color=False)
+
+
+def test_a_job_asking_for_all_the_vram_waits_while_another_job_holds_some(world, tmp_path):
+    d, _ = _beside_a_program_dibs_wont_stop(world)
+    other = submit(d, tmp_path, SLEEPER, vram=GiB)
+    job_id = submit(d, tmp_path, SLEEPER, vram=8 * GiB)
+    d.tick()
+    assert job(d, other).state == State.RUNNING and job(d, job_id).state == State.QUEUED
+    view = _view(d, job_id)
+    assert view["waiting_for"] == f"needs {ALL_OF_GPU}, of which 6.6G is free"
+    assert view["predicted_start"] is not None
+    assert ALL_OF_GPU in render_show(view, time.time())
+    d.cancel([other])
+    run_until(d, lambda: job(d, job_id).state == State.RUNNING)
+
+
+def test_the_retry_with_all_the_vram_runs_beside_a_program_dibs_wont_stop(world, tmp_path):
+    d, backend = _beside_a_program_dibs_wont_stop(world)
+    job_id = _gpu_job(d, tmp_path, 6 * GiB, SLEEPER, retry=True)
+    pid = _job_python_pid(d, job_id)
+    backend.procs.append(GpuProcess(pid, 0, int(7.7 * GiB)))  # past what's left beside the program
+    run_until(d, lambda: job(d, job_id).attempts and job(d, job_id).state == State.RUNNING)
+    j = job(d, job_id)
+    assert j.request.vram == 8 * GiB and j.vram_beside == int(0.4 * GiB)

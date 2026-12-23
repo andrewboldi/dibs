@@ -11,7 +11,7 @@ plan() is a pure function: same inputs, same plan; no clock, no I/O.
 
 import bisect
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from dibs.model import Capacity, Request, fits_machine
@@ -126,9 +126,13 @@ class _Profile:
                 self.vram[k][pos] += amount
                 self.jobs[k][pos] += jobs
 
-    def earliest(self, req: Request, whole: tuple[int, list[int]] | None = None) -> tuple[float, tuple[int, ...]]:
+    def earliest(
+        self, req: Request, whole: tuple[int, list[int]] | None = None, need: list[int] | None = None
+    ) -> tuple[float, tuple[int, ...]]:
         """The earliest start at which req fits for its whole run, and the GPU positions to use. With
-        whole (every CPU and each GPU's VRAM), only when all of them are free: no other job runs."""
+        whole (every CPU and each GPU's VRAM), only when all of them are free: no other job runs. need: the VRAM it takes
+        to be free on each GPU, req.vram where none is given."""
+        need = need or [req.vram] * len(self.vram[0])
         n, k = len(self.times), 0
         while k < n:
             start = self.times[k]
@@ -154,11 +158,24 @@ class _Profile:
                 return start, ()
             # The GPUs with the fewest jobs over its run, since jobs on one GPU share its compute (#146);
             # then the least room that fits, keeping a big GPU for big jobs.
-            eligible = sorted((most_jobs[pos], free, pos) for pos, free in enumerate(low_vram) if free >= req.vram)
+            eligible = sorted((most_jobs[pos], free, pos) for pos, free in enumerate(low_vram) if free >= need[pos])
             if len(eligible) >= req.gpus:
                 return start, tuple(sorted(pos for _, _, pos in eligible[: req.gpus]))
             k += 1
         raise AssertionError("a request that fits the machine must fit once everything ends")
+
+
+def asks_all_vram(req: Request, capacity: Capacity) -> bool:
+    """Whether the job asks for a whole GPU's memory (--vram all, or as much as the largest has)."""
+    return bool(req.gpus) and req.vram >= capacity.max_vram
+
+
+def _needs(req: Request, capacity: Capacity, usable_vram: list[int]) -> list[int]:
+    """The VRAM that must be free on each GPU for the job. All of it means all but what programs outside
+    dibs keep there (#384): they're part of the machine, so only other jobs make such a job wait."""
+    if not asks_all_vram(req, capacity):
+        return [req.vram] * len(usable_vram)
+    return [usable if g.vram >= req.vram and usable else req.vram for g, usable in zip(capacity.gpus, usable_vram)]
 
 
 _ALL = 1 << 62  # more than any machine has: what an exclusive job takes from everyone else
@@ -170,15 +187,18 @@ def _plural(n: int, word: str) -> str:
 
 def plan(
     capacity: Capacity, running: Sequence[Running], queued: Sequence[Queued], now: float, outside_mem: int = 0,
-    outside_top: tuple[str, int] | None = None,
+    outside_top: tuple[str, int] | None = None, outside_vram: Mapping[int, int] | None = None,
 ) -> Plan:
     """outside_mem is RAM in use by programs outside dibs: it isn't handed out, and a job that can't fit
-    beside it waits, without a predicted start, until those programs free some."""
+    beside it waits, without a predicted start, until those programs free some. So is outside_vram, the
+    memory on each GPU (by index) that programs outside dibs hold and keep (#384)."""
     gpu_pos = {g.index: pos for pos, g in enumerate(capacity.gpus)}
     cpu_set = set(capacity.cpus)
 
     busy_cpus = {c for r in running for c in r.cpu_ids if c in cpu_set}
-    free_vram = [g.vram for g in capacity.gpus]
+    held_vram = {g.index: used for g in capacity.gpus if (used := (outside_vram or {}).get(g.index, 0)) > 0}
+    usable_vram = [max(0, g.vram - held_vram.get(g.index, 0)) for g in capacity.gpus]
+    free_vram = list(usable_vram)
     on_gpu = [0] * len(capacity.gpus)
     usable_mem = capacity.mem - outside_mem
     free_mem = usable_mem
@@ -202,7 +222,7 @@ def plan(
         if r.request.exclusive:
             profile.block(now, end)
             blocker = r.job_id
-    whole = (len(cpu_set), [g.vram for g in capacity.gpus])
+    whole = (len(cpu_set), usable_vram)
 
     order = sorted(queued, key=lambda q: (q.tag, q.submitted, q.job_id))
     placed: dict[int, tuple[float, float, tuple[int, ...]]] = {}
@@ -210,7 +230,10 @@ def plan(
     for q in order:
         if fits_machine(q.request, capacity) or q.request.mem > usable_mem:
             continue
-        start, positions = profile.earliest(q.request, whole if q.request.exclusive else None)
+        need = _needs(q.request, capacity, usable_vram)
+        if sum(1 for free, wanted in zip(usable_vram, need) if free >= wanted) < q.request.gpus:
+            continue
+        start, positions = profile.earliest(q.request, whole if q.request.exclusive else None, need)
         end = start + q.request.time
         if q.request.exclusive:
             profile.block(start, end)
@@ -242,8 +265,8 @@ def plan(
                 q.job_id, position, None, None, (), f"can't fit this machine: {problem}"
             )
             continue
-        if q.job_id not in placed:  # waits for programs outside dibs to free RAM
-            reason, lacks, behind = _reason(q, order, placed, now, now_cpus, now_mem, now_vram, outside_mem, rests, outside_top, **seated)
+        if q.job_id not in placed:  # waits for programs outside dibs to free memory
+            reason, lacks, behind = _reason(q, order, placed, now, now_cpus, now_mem, now_vram, outside_mem, rests, outside_top, held_vram=held_vram, capacity=capacity, **seated)
             predictions[q.job_id] = Prediction(q.job_id, position, None, None, (), reason, lacks, behind)
             continue
         start, end, gpu_ids = placed[q.job_id]
@@ -253,7 +276,7 @@ def plan(
         elif start > now and blocker is not None:
             reason = f"waits for #{blocker}, which has the machine to itself"
         elif start > now:
-            reason, lacks, behind = _reason(q, order, placed, now, now_cpus, now_mem, now_vram, outside_mem, rests, outside_top, **seated)
+            reason, lacks, behind = _reason(q, order, placed, now, now_cpus, now_mem, now_vram, outside_mem, rests, outside_top, held_vram=held_vram, capacity=capacity, **seated)
         r = rests.get(q.job_id)
         after = (r.job_id, now - r.started - r.request.time, r.request.time) if r else None
         predictions[q.job_id] = Prediction(q.job_id, position, start, end, gpu_ids, reason, lacks, behind, after)
@@ -263,7 +286,7 @@ def plan(
 
 def _reason(
     q, order, placed, now, free_cpus, free_mem, free_vram, outside_mem=0, rests=None, outside_top=None, free_igpu=0,
-    igpu_holders=(),
+    igpu_holders=(), held_vram=None, capacity=None,
 ) -> tuple[str, tuple[str, ...], int | None]:
     """Why a queued job isn't starting now, and the same in a word or two for dibs top: what it lacks,
     and the job ahead in line it would delay."""
@@ -280,16 +303,30 @@ def _reason(
         short.append(f"{format_size(req.mem)} RAM ({left} free{outside})")
         lacks.append("RAM")
     if req.gpus:
-        roomy = sum(1 for free in free_vram if free >= req.vram)
+        away = ""  # GPU memory programs outside dibs hold (#384)
+        if held_vram and len(free_vram) == 1:
+            away = f", {format_size(sum(held_vram.values()))} in use outside dibs"
+        elif held_vram:
+            away = ", in use outside dibs: " + ", ".join(f"{format_size(used)} on GPU {g}" for g, used in held_vram.items())
+        usable = [max(0, g.vram - (held_vram or {}).get(g.index, 0)) for g in capacity.gpus]
+        need = _needs(req, capacity, usable)
+        roomy = sum(1 for free, wanted in zip(free_vram, need) if free >= wanted)
+        whole = bool(held_vram) and asks_all_vram(req, capacity)
         if roomy < req.gpus:
-            vram = format_size(req.vram)
+            vram = "all their" if whole else format_size(req.vram)
             lacks.append("GPUs" if req.gpus > 1 else "VRAM")
-            if req.gpus > 1:
-                short.append(f"{req.gpus} GPUs with {vram} VRAM free ({roomy} {'has' if roomy == 1 else 'have'} it)")
+            # The card "all" would take: of those big enough, the one programs outside leave the most of.
+            pos = max((p for p, g in enumerate(capacity.gpus) if g.vram >= req.vram), key=lambda p: usable[p], default=None)
+            if req.gpus == 1 and whole and pos is not None and (held := held_vram.get(capacity.gpus[pos].index, 0)):
+                free = format_size(max(free_vram[pos], 0))
+                short.append(f"all of GPU {capacity.gpus[pos].index} ({format_size(usable[pos])}, with "
+                             f"{format_size(held)} in use outside dibs), of which {free} is free")  # fmt: skip
+            elif req.gpus > 1:
+                short.append(f"{req.gpus} GPUs with {vram} VRAM free ({roomy} {'has' if roomy == 1 else 'have'} it{away})")
             else:
                 most = format_size_against(max(max(free_vram, default=0), 0), req.vram)
                 where = f"{most} free" if len(free_vram) == 1 else f"at most {most} free on one GPU"
-                short.append(f"{vram} VRAM ({where})")
+                short.append(f"{vram} VRAM ({where}{away})")
                 if q.asked_vram is not None and q.asked_vram < req.vram:  # #183
                     short[-1] += f": its earlier runs held that much, though it asks for {format_size(q.asked_vram)}"
     if req.igpu and free_igpu < 1:  # #276

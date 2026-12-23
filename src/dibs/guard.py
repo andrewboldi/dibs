@@ -20,12 +20,14 @@ from dibs.units import format_size, suggest_size
 
 WHY = {
     "allowed": "allowlisted",
+    "allowed-folder": "in an allowed folder",
     "desktop": "launched from the desktop",
     "other-user": "another user's",
     "other-dibs": "another dibs's job",
     "preexisting": "already running when the guard started",
     "inherited": "started by work that was already running when the guard started",
     "warn": "warn mode",
+    "off": "the guard is off",
 }
 
 
@@ -34,7 +36,7 @@ class Verdict:
     pid: int
     gpu_index: int
     used: int | None
-    kind: str  # job, stop, warn, allowed, desktop, other-user, other-dibs, preexisting, inherited
+    kind: str  # job, stop, warn, allowed, allowed-folder, desktop, other-user, other-dibs, preexisting, inherited, off
     job_id: int | None
 
 
@@ -46,6 +48,29 @@ def _allowed(pid: int, allow: Sequence[str]) -> bool:
     if argv:
         names.add(os.path.basename(argv[0]))
     return bool(names & set(allow))
+
+
+def _working_in(pid: int, folders: Sequence[str]) -> bool:
+    """Whether the process's working folder is one of these folders (real paths), or inside one."""
+    cwd = procs.cwd(pid) if folders else None
+    return cwd is not None and any(cwd == f or cwd.startswith(f.rstrip(os.sep) + os.sep) for f in folders)
+
+
+def in_allowed_folder(pid: int, folders: Sequence[str]) -> bool:
+    """Whether the process, or a program it runs under, works in one of the allowed folders (#390): what
+    such a program started stays allowed after changing folder. Only up to its terminal: the tmux server
+    or terminal that opened the pane has a folder of its own, which says nothing about the pane's."""
+    if not folders:
+        return False
+    for _ in range(64):
+        if _working_in(pid, folders):
+            return True
+        up = procs.parent(pid) or 0
+        terminal = procs.tty(pid)
+        if up <= 1 or (terminal and procs.tty(up) != terminal):
+            return False  # `pid` is the first process on its terminal: its parent is what opened it
+        pid = up
+    return False
 
 
 # Apps that host a shell, where agents run (terminals, editors with a built-in terminal, agent apps):
@@ -79,6 +104,7 @@ def classify(
     parents: Collection[tuple[int, int]] = (),
     instance: str = "",
     desktop: bool = True,
+    folders: Sequence[str] = (),
 ) -> list[Verdict]:
     """What to do about each GPU process. `parents` are (pid, start ticks) of programs whose GPU
     processes were already running when the guard started: what they start later is theirs too."""
@@ -87,9 +113,7 @@ def classify(
         if p.pid in job_of_pid:
             verdicts.append(Verdict(p.pid, p.gpu_index, p.used, "job", job_of_pid[p.pid]))
             continue
-        if mode == "off":
-            continue
-        kind = _judge(p.pid, mode, allow, since, my_uid, parents, instance, desktop)
+        kind = _judge(p.pid, mode, allow, since, my_uid, parents, instance, desktop, folders)
         if kind is not None:
             verdicts.append(Verdict(p.pid, p.gpu_index, p.used, kind, None))
     return verdicts
@@ -97,20 +121,24 @@ def classify(
 
 def _judge(
     pid: int, mode: str, allow: Sequence[str], since: float, my_uid: int,
-    parents: Collection[tuple[int, int]], instance: str, desktop: bool,
+    parents: Collection[tuple[int, int]], instance: str, desktop: bool, folders: Sequence[str],
 ) -> str | None:  # fmt: skip
     """What to do about a process outside dibs: "stop", "warn", or why it's left alone (a WHY key);
-    None if it's gone."""
+    None if it's gone. With the guard off, everything outside dibs is left alone, but still counted (#384)."""
     owner = procs.uid(pid)
     started = procs.start_time(pid)
     if owner is None or started is None:
         return None
+    if mode == "off":
+        return "off"
     if owner != my_uid:
         return "other-user"
     if _other_dibs_job(pid, instance):
         return "other-dibs"
     if _allowed(pid, allow):
         return "allowed"
+    if in_allowed_folder(pid, folders):
+        return "allowed-folder"
     if desktop and _launched_from_desktop(pid):
         return "desktop"
     if started < since:
@@ -159,6 +187,7 @@ def ram_hog(
     parents: Collection[tuple[int, int]] = (),
     instance: str = "",
     desktop: bool = True,
+    folders: Sequence[str] = (),
     left: list[tuple[int, int, str]] | None = None,
 ) -> tuple[int, int, str] | None:
     """The program to stop while the machine is short of memory, as (pid, RAM it holds, "stop" or
@@ -184,7 +213,7 @@ def ram_hog(
             if any(_is_agent(child) for child in procs.descendants(pid, cmap)):
                 why = "an agent runs under it"  # stopping it would stop the agent: the tmux server, a pane's shell (#141)
         if why is None:
-            kind = _judge(pid, mode, allow, since, my_uid, parents, instance, desktop)
+            kind = _judge(pid, mode, allow, since, my_uid, parents, instance, desktop, folders)
             if kind in ("stop", "warn"):
                 return pid, held, kind
             why = _LEFT_ALONE.get(kind or "", kind)
@@ -197,6 +226,7 @@ _LEFT_ALONE = {
     "other-user": "another user's",
     "other-dibs": "another dibs's job",
     "allowed": "on the guard's allow list",
+    "allowed-folder": "in a folder on the guard's allow list",
     "desktop": "launched from the desktop",
     "preexisting": "it was running before the guard started",
     "inherited": "started by a program the guard leaves alone",
@@ -310,7 +340,7 @@ def _session_of(pid: int, env: Mapping[str, str]) -> str | None:
         return None
 
 
-def stop_for_ram(pid: int, held: int, available: int, total: int) -> dict | None:
+def stop_for_ram(pid: int, held: int, available: int, total: int, folders: Sequence[str] = ()) -> dict | None:
     """Stop a program (and what it started) for holding too much RAM outside dibs, leaving the note in
     its output; the event to record, or None if it was already gone."""
     if not procs.alive(pid):
@@ -319,7 +349,7 @@ def stop_for_ram(pid: int, held: int, available: int, total: int) -> dict | None
     env = procs.environ(pid) or {}
     message = ram_stop_message(pid, argv, held, available, total)
     session = _session_of(pid, env)
-    procs.stop_with_message([pid], message)
+    procs.stop_with_message([pid], message, keep=lambda child: _working_in(child, folders))
     return {"pid": pid, "command": argv, "ram": held, "session": session, "message": message}
 
 
@@ -364,16 +394,20 @@ def _program_of(pid: int, pane: Collection[int]) -> int | None:
 
 
 def heavy_notice(
-    cgroup_path: str, cores: float, seconds: float, *, least: float = 0.0, recent: float = math.inf
+    cgroup_path: str, cores: float, seconds: float, *, least: float = 0.0, recent: float = math.inf,
+    folders: Sequence[str] = (),
 ) -> dict | None:
     """What to tell the agent whose terminal (a pane's cgroup) kept `cores` busy outside dibs (`recent`
     over its last interval): about the program it ran whose processes together keep the most cores
     busy, if that's at least `least`. Nothing is stopped, and nothing is written into the program's
-    output, which may be data. None when there's no such program."""
+    output, which may be data. Programs in an allowed folder are passed over (#390). None when there's no
+    such program."""
     pids = procs.cgroup_procs(cgroup_path)
-    pane, programs = set(pids), {}
+    pane, programs, passed = set(pids), {}, False
     for pid in pids:
         rate = None if _is_agent(pid) else procs.cpu_rate(pid)
+        if rate is not None and in_allowed_folder(pid, folders):
+            rate, passed = None, passed or rate > 0
         program = None if rate is None else _program_of(pid, pane)
         if program is not None:
             programs[program] = programs.get(program, 0.0) + rate
@@ -389,15 +423,17 @@ def heavy_notice(
     # The program's own cores and time: the terminal's two-minute average also counts the time before it
     # started, and gave a program told under a minute in half the cores it used (#217). Never more than
     # the whole terminal kept busy (#219).
-    cores = min(max(cores, programs[pid]), max(cores, recent))
+    # With an allowed folder's programs passed over, the terminal's cores aren't all this program's.
+    cores = programs[pid] if passed else min(max(cores, programs[pid]), max(cores, recent))
     started = procs.start_time(pid)
     seconds = seconds if started is None else max(0.0, min(seconds, time.time() - started))
     message = heavy_message(pid, argv, max(1, round(cores)), seconds)
     return {"pid": pid, "command": argv, "cores": cores, "session": session, "message": message}
 
 
-def enforce(verdicts: Sequence[Verdict]) -> list[dict]:
-    """Stop every process judged "stop" (and what it started), each once; returns one event per stop."""
+def enforce(verdicts: Sequence[Verdict], folders: Sequence[str] = ()) -> list[dict]:
+    """Stop every process judged "stop" (and what it started, but for what works in an allowed folder), each
+    once; returns one event per stop."""
     events, done = [], set()
     for v in verdicts:
         if v.kind != "stop" or v.pid in done:
@@ -409,7 +445,7 @@ def enforce(verdicts: Sequence[Verdict]) -> list[dict]:
         env = procs.environ(v.pid) or {}
         message = stop_message(v.pid, argv, v.gpu_index, v.used, procs.rss(v.pid))
         session = _session_of(v.pid, env)
-        procs.stop_with_message([v.pid], message)
+        procs.stop_with_message([v.pid], message, keep=lambda child: _working_in(child, folders))
         events.append(
             {"pid": v.pid, "command": argv, "gpu": v.gpu_index, "used": v.used, "session": session, "message": message}
         )

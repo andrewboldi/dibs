@@ -124,3 +124,18 @@ def test_a_6g_and_a_2g_job_start_together_on_an_8188m_gpu():
     cap = build_capacity(Config(), CPUS, 30 * GiB, [Gpu(0, "GPU-a", "A", 8188 * MiB)])
     jobs = [Queued(1, Request(1, GiB, 1, 6 * GiB, 60.0), 160.0, 100.0), Queued(2, Request(1, GiB, 1, 2 * GiB, 60.0), 161.0, 101.0)]
     assert sorted(s.job_id for s in plan(cap, [], jobs, 102.0).starts) == [1, 2]
+
+
+def test_load_config_allowed_folders(tmp_path, monkeypatch):
+    # #390: folders the guard leaves alone, with ~ for the home folder.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "config.toml").write_text('guard_allow_folders = ["~/robot", "/srv/rig/"]\n')
+    config = load_config(tmp_path / "config.toml")
+    assert config.guard_allow_folders == (os.path.realpath(tmp_path / "robot"), os.path.realpath("/srv/rig"))
+
+
+@pytest.mark.parametrize("value", ['"~/robot"', '["robot"]', '[""]', "[1]"])
+def test_load_config_rejects_bad_allowed_folders(tmp_path, value):
+    (tmp_path / "config.toml").write_text(f"guard_allow_folders = {value}\n")
+    with pytest.raises(ConfigError, match="'guard_allow_folders' must be a list of folders"):
+        load_config(tmp_path / "config.toml")

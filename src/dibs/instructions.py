@@ -97,7 +97,8 @@ call. Read them, and don't filter them out of dibs's output.
   free). When it goes ahead of another agent's job, your session's later jobs pay that time back.
   Keep 5 unless a person is waiting on this job right now (then 8-10), or nobody is waiting at all
   (then lower, which earns your next job a head start for as long as this one waited).
-- `all` works for --cpus, --mem and --vram when a job needs the whole machine or a whole GPU.
+- `all` works for --cpus, --mem and --vram when a job needs the whole machine or a whole GPU. A
+  whole GPU is what programs outside dibs that dibs won't stop leave of it.
 - `--name LABEL` to label it, `-o FILE` to write its output somewhere you choose.
 - `--exclusive` for a timing run (a benchmark): nothing else runs beside the job, so other jobs can't
   disturb the measurement. It waits until no other job is running, so use it only when you need

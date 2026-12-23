@@ -59,9 +59,28 @@ def _home(path: str) -> str:
     return "~" + path[len(home) :] if home != "/" and path.startswith(home + "/") else path
 
 
-def asks_for(request: dict) -> str:
+def _vram_size(job: dict) -> int:
+    """The GPU memory a job gets on each of its GPUs: what it asked for, or, asking for all of it, what
+    programs outside dibs leave (#384)."""
+    return job["request"]["vram"] - job.get("vram_beside", 0)
+
+
+def _all_beside(job: dict) -> str:
+    """How a job asking for all the VRAM is described while programs outside dibs hold some; "" otherwise."""
+    if not job.get("vram_beside"):
+        return ""
+    size, held = format_size(_vram_size(job)), format_size(job["vram_beside"])
+    if job["request"]["gpus"] > 1:
+        return f"all of {job['request']['gpus']} GPUs ({size} each, with up to {held} in use outside dibs)"
+    gpu = job["gpu_ids"][0] if job.get("gpu_ids") else job.get("beside_gpu")
+    return f"all of GPU {gpu} ({size}, with {held} in use outside dibs)"
+
+
+def asks_for(request: dict, beside: str = "") -> str:
     parts = [_plural(request["cpus"], "CPU"), f"{format_size(request['mem'])} RAM"]
-    if request["gpus"]:
+    if beside:
+        parts.append(beside)
+    elif request["gpus"]:
         parts.append(f"{format_size(request['vram'])} VRAM on {_plural(request['gpus'], 'GPU')}")
     if request.get("igpu"):  # #276
         parts.append("the integrated GPU")
@@ -108,7 +127,7 @@ def render_earlier(earlier: list[dict], match: str = "command") -> str:
         if e.get("peak_mem") is not None:
             used.append(f"RAM {format_size(e['peak_mem'])} of {format_size(r['mem'])}")
         if e.get("peak_vram") is not None and r.get("vram"):
-            used.append(f"VRAM {format_size(e['peak_vram'])} of {format_size(r['vram'])}")
+            used.append(f"VRAM {format_size(e['peak_vram'])} of {format_size(_vram_size(e))}")
         if e.get("gpu_idle"):  # it held GPU memory with the GPU idle (#180)
             used.append(f"GPU idle {format_duration(e['gpu_idle'])}")
         if used:
@@ -149,12 +168,22 @@ def _sizing(job: dict) -> str:
     return f"{fact} would do."
 
 
+def _waits_outside(job: dict) -> bool:
+    """Whether a queued job with no predicted start only waits for programs outside dibs to free RAM or GPU
+    memory (#384): it can run here."""
+    return "outside dibs" in job.get("waiting_for", "")
+
+
 def render_submit(job: dict, now: float) -> str:
     name, job_id = f"Job {job['id']} ({job['name']})", job["id"]
     if job["state"] == "running":
         head = f"{name} started.{_sizing(job)}"
+        if beside := _all_beside(job):
+            head += f" It has {beside}."
     elif job["state"] == "queued" and job.get("held"):  # #342
         head = f"{name} queued, {_held(job, now)}. It keeps its place."
+    elif job["state"] == "queued" and job.get("predicted_start") is None and _waits_outside(job):
+        head = f"{name} queued, with no start time until programs outside dibs free memory: {job['waiting_for']}"
     elif job["state"] == "queued" and job.get("predicted_start") is None:
         head = f"{name} queued, but it can't run on this machine as it is: {job['waiting_for']}"
     elif job["state"] == "queued":
@@ -206,7 +235,8 @@ def _when_cell(job: dict, now: float) -> str:
         if job.get("held"):  # #342
             return f"held until {clock(job['held']['until'], now)}"
         if job.get("predicted_start") is None:
-            return f"can't run here: {job['waiting_for']}"
+            said = "waits" if _waits_outside(job) else "can't run here"
+            return f"{said}: {job['waiting_for']}"
         if job["predicted_start"] <= now + 0.5:
             return "starting"
         cell = f"starts {_after(job['after']) if job.get('after') else when(job['predicted_start'], now)}"
@@ -224,8 +254,8 @@ def _vram_cell(job: dict) -> str:
     if not req["vram"]:
         return "igpu" if req.get("igpu") else "-"  # #276
     if job["state"] == "running" and job.get("gpu_ids"):
-        return f"{format_size(req['vram'])}@{','.join(str(g) for g in job['gpu_ids'])}"
-    return format_size(req["vram"]) + (f"×{req['gpus']}" if req["gpus"] > 1 else "")
+        return f"{format_size(_vram_size(job))}@{','.join(str(g) for g in job['gpu_ids'])}"
+    return format_size(_vram_size(job)) + (f"×{req['gpus']}" if req["gpus"] > 1 else "")
 
 
 def _command(argv: list[str], width: int = 60) -> str:
@@ -319,13 +349,13 @@ def render_show(job: dict, now: float) -> str:
         ("folder", _home(job["cwd"]) + (", run from a copy of its code made at submit" if job.get("snapshot") else "")),
         ("session", job["session_label"]),
         *([("priority", str(job["priority"]))] if job.get("priority", 5) != 5 else []),
-        ("asks for", asks_for(job["request"]) + (", with the machine to itself" if job["request"].get("exclusive") else "")),
+        ("asks for", asks_for(job["request"], _all_beside(job)) + (", with the machine to itself" if job["request"].get("exclusive") else "")),
     ]
     if state == "queued":
         if job.get("held"):  # #342
             rows.append(("waiting", _held(job, now)))
         elif job.get("predicted_start") is None:
-            rows.append(("can't run", job["waiting_for"]))
+            rows.append(("waits" if _waits_outside(job) else "can't run", job["waiting_for"]))
         else:
             if job.get("after"):
                 rows.append(("expected", f"start {_after(job['after'])}"))
@@ -377,7 +407,7 @@ def render_show(job: dict, now: float) -> str:
         rows.append((f"try {i}", attempt.get("reason") or ""))
     peaks = []
     if job.get("peak_vram") is not None and job["request"]["vram"]:
-        peaks.append(f"VRAM {format_size(job['peak_vram'])} of {format_size(job['request']['vram'])}")
+        peaks.append(f"VRAM {format_size(job['peak_vram'])} of {format_size(_vram_size(job))}")
     if job.get("peak_mem") is not None:
         grown = f", grown to a {format_size(job['ram_limit'])} limit" if (job.get("ram_limit") or 0) > job["request"]["mem"] else ""
         spilled = f", {format_size(job['peak_swap'])} more spilled into swap" if job.get("peak_swap") else ""  # #257
@@ -647,7 +677,7 @@ def _top_vram(job: dict, several_gpus: bool) -> str:
     """The VRAM cell in dibs top: which GPU a job runs on only when there are several (#118)."""
     if several_gpus or not job["request"]["vram"]:
         return _vram_cell(job)
-    return format_size(job["request"]["vram"])
+    return format_size(_vram_size(job))
 
 
 def _tick(seconds: float) -> str:
@@ -744,7 +774,7 @@ def _machine(snapshot: dict, width: int) -> list[_Line]:
                      format_size, swap_away if swap_away >= swap["total"] / 100 else 0, "used outside",
                      [max(0, (j.get("swap_limit") or 0) - (j.get("swap_in_use") or 0)) for j in running]))  # fmt: skip
     for g in cap["gpus"]:
-        shares = [(j["request"]["vram"], _job_color(j["id"])) for j in running if g["index"] in j.get("gpu_ids", [])]
+        shares = [(_vram_size(j), _job_color(j["id"])) for j in running if g["index"] in j.get("gpu_ids", [])]
         rows.append((f"gpu {g['index']}" if len(cap["gpus"]) > 1 else "gpu", g["vram"], shares, format_size,
                      (away.get("vram") or {}).get(str(g["index"]), 0), "used outside"))  # fmt: skip
     if cap.get("igpu"):  # the integrated GPU, by how busy each job keeps it (#274)
