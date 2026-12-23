@@ -222,11 +222,11 @@ def test_a_smaller_gpu_ask_is_suggested_down_to_the_smallest_a_run_finished_with
 
 
 def test_gpu_advice_says_when_a_run_at_a_smaller_ask_failed(make_daemon, tmp_path):
-    # #398, from #391's runs: three at 6G finished at a 1.5G peak, then two at 2G failed after about a minute.
+    # #398, from #391's runs: five at 6G finished at a 1.5G peak, then two at 2G failed within a minute.
     d = make_daemon()
     script = _script(tmp_path)
     start = time.time() - 86400
-    _runs(d, tmp_path, script, 3, request={"gpus": 1, "vram": 6 * GiB}, peak_vram=int(1.49 * GiB), start=start)
+    _runs(d, tmp_path, script, 5, request={"gpus": 1, "vram": 6 * GiB}, peak_vram=int(1.49 * GiB), start=start)
     _runs(d, tmp_path, script, 2, request={"gpus": 1, "vram": 2 * GiB}, peak_vram=200 * MiB, state=State.FAILED,
           ran=55.0, start=start + 5000)  # fmt: skip
     last = max(j.id for j in d.store.jobs() if j.state == State.FAILED)
@@ -636,4 +636,57 @@ def test_advice_reads_past_a_burst_of_runs_that_failed_at_once(make_daemon, tmp_
     told = " | ".join(_advice(d))
     assert "The last 5 runs of train.py held at most 200M of GPU memory" in told
     assert "The last 5 runs of train.py took 30s, 30s, 30s, 30s, 30s, against 10m estimates" in told
+    run_until(d, lambda: finished(d, new))
+
+
+def test_a_run_that_failed_within_a_minute_doesnt_count_toward_gpu_memory(make_daemon, tmp_path):
+    # #391: a run at a smaller ask failed within a minute at a 0.2G peak, and the next jobs of the same command were
+    # planned from it, though the script's finished runs had held 1.5G.
+    d = make_daemon()
+    script = _script(tmp_path)
+    start = time.time() - 86400
+    _runs(d, tmp_path, script, 5, request={"gpus": 1, "vram": 6 * GiB}, peak_vram=int(1.5 * GiB), start=start)
+    _runs(d, tmp_path, script, 1, args=["9"], request={"gpus": 1, "vram": 2 * GiB}, peak_vram=int(0.2 * GiB),
+          state=State.FAILED, ran=55.0, start=start + 6000)  # fmt: skip
+    new = submit(d, tmp_path, [PY, str(script), "9"], vram=8 * GiB, session="s1")
+    assert job(d, new).history_vram == int(1.5 * GiB)
+    (told,) = _advice(d)
+    assert told.startswith(f"The last 5 runs of train.py held at most 1.5G of GPU memory, and job {new} asks for 8G")
+    run_until(d, lambda: finished(d, new))
+
+
+_VRAM_STOP = "stopped: used 2.2G VRAM on GPU 0, reserved 2G, in its first minute, so it was likely still growing"
+
+
+@pytest.mark.parametrize(
+    "run, counts",
+    [
+        (dict(state=State.DONE, ran=5.0), True),
+        (dict(state=State.FAILED, ran=5.0, reason=_VRAM_STOP), True),  # its peak shows what the script needs
+        (dict(state=State.FAILED, ran=60.0), True),
+        (dict(state=State.CANCELLED, ran=90.0, reason="cancelled"), True),
+        (dict(state=State.FAILED, ran=55.0), False),
+        (dict(state=State.CANCELLED, ran=55.0, reason="cancelled"), False),
+        (dict(state=State.FAILED, ran=55.0, reason="killed: went over its 5G RAM reservation"), False),
+        (dict(state=State.FAILED, ran=55.0, reason="stopped to give back borrowed RAM: the machine was short of memory"),
+         False),
+        (dict(state=State.FAILED, ran=3600.0, asleep=3570.0), False),  # 30 s awake
+    ],
+)  # fmt: skip
+def test_which_runs_count_toward_a_scripts_gpu_memory(make_daemon, tmp_path, run, counts):
+    d = make_daemon()
+    script = _script(tmp_path)
+    _runs(d, tmp_path, script, 1, request={"gpus": 1, "vram": 2 * GiB}, peak_vram=2 * GiB, **run)
+    new = submit(d, tmp_path, [PY, str(script), "9"], vram=GiB, session="s1")
+    assert job(d, new).history_vram == (2 * GiB if counts else None)
+    run_until(d, lambda: finished(d, new))
+
+
+def test_a_run_that_slept_through_its_first_minute_shows_no_ram_need(make_daemon, tmp_path):
+    # #391: the minute a failed run takes to show what it needs is time awake, for RAM as for GPU memory.
+    d = make_daemon()
+    script = _script(tmp_path)
+    _runs(d, tmp_path, script, 1, peak_mem=GiB, state=State.FAILED, ran=3600.0, asleep=3570.0)
+    new = submit(d, tmp_path, [PY, str(script), "9"], session="s1")
+    assert job(d, new).history_mem is None
     run_until(d, lambda: finished(d, new))

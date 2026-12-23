@@ -31,6 +31,7 @@ from dibs.agents import PANE_SCOPES
 from dibs.gpu import GpuBackend, NvmlBackend, open_backend
 from dibs.machine import Config, ConfigError, build_capacity, detect_cpus, detect_mem, load_config
 from dibs.model import (
+    SHOWS_AFTER,
     CREDIT_MAX,
     GPU_IDLE_AFTER,
     TERMINAL,
@@ -115,6 +116,7 @@ HEAVY_SHARE = 1 / 6  # of the machine's cores, at least 2
 TELL_EVERY = 3600.0  # seconds: at most this often per terminal
 HOOK_WAIT = 1800.0  # seconds: messages a session's Claude Code hook leaves waiting this long go to its commands (#333)
 MESSAGES = ("stop", "heavy", "idle_gpu", "disk_writer", "gpu_unasked", "failed", "advice")  # what sessions are told
+VRAM_STOP = "stopped: used "  # how the reason starts for a job stopped for more GPU memory than it asked
 _FLAG_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # a session id safe as a flag's file name (#333)
 TOLD_WINDOW = 86400.0  # how far back a session is told, at its next dibs command, what the guard stopped (#135)
 FAILED_FOR = 3600.0  # seconds: a failed job is told at each of its session's dibs commands this long at most (#176)
@@ -135,7 +137,6 @@ OVER_ASK_RUNS = 3  # runs that finished well, the job's own too, that must agree
 OVER_ASK_CPU_RAN = 120.0  # seconds: a shorter run says little about how many CPUs it keeps busy (#336)
 OVER_ASK_LOOK = 15  # a script's newest runs read for those that went past their estimates (#387)
 LONGEST_RUNS = 3  # earlier runs like a job it takes to expect an overrun as long as the longest (#227)
-SHOWS_RAM_AFTER = 60.0  # seconds: a run that failed or was cancelled sooner doesn't show what its command needs (#280)
 TRIED_LESS_AGE = 7 * 86400.0  # seconds: how long a try with less RAM that failed at start holds back advice to ask for less (#420)
 GROWN_TELL = 1.0  # a job holding more than this many times its RAM request has its session told (#251, #336)
 WAIT_RECHECK = 5.0  # a long-polling wait re-checks its jobs at least this often
@@ -195,15 +196,33 @@ def swap_limit(job: Job) -> int:
     return 0 if job.request.exclusive else int(job.request.mem * SPILL_SHARE)
 
 
+def _awake(job: Job) -> float:
+    """How long a finished run ran, the time the machine slept left out; 0 if it never started."""
+    if job.started is None or job.ended is None:
+        return 0.0
+    return job.ended - job.started - (job.asleep or 0.0)
+
+
+def _shows_vram(job: Job) -> bool:
+    """Whether an earlier run's peak GPU memory shows what its command needs (#391): it finished normally, ran
+    SHOWS_AFTER or longer, or was stopped for using more than it asked. A run that ended sooner any other way may
+    not have reached its working size."""
+    return job.state == State.DONE or _awake(job) >= SHOWS_AFTER or (job.reason or "").startswith(VRAM_STOP)
+
+
+def _held_vram(job: Job) -> bool:
+    """Whether an earlier run counts toward the GPU memory its command is planned at."""
+    return bool(job.peak_vram) and _shows_vram(job)
+
+
 def _shows_ram(job: Job) -> bool:
     """Whether an earlier run's peak RAM shows what its command needs (#280): it finished normally, ran
-    SHOWS_RAM_AFTER or longer, or was killed at its RAM limit. A run that failed at startup or was
+    SHOWS_AFTER or longer, or was killed at its RAM limit. A run that failed at startup or was
     cancelled within seconds peaked at about what its interpreter takes to start."""
     if not job.peak_mem:
         return False
-    ran = (job.ended or 0.0) - (job.started or 0.0)
     killed = job.state == State.FAILED and (job.reason or "").startswith("killed: went over its")
-    return job.state == State.DONE or ran >= SHOWS_RAM_AFTER or killed
+    return job.state == State.DONE or _awake(job) >= SHOWS_AFTER or killed
 
 
 def _elsewhere(ids: Sequence[int]) -> str:
@@ -1167,7 +1186,7 @@ class Daemon:
         GPU's worth, for a job that asks for a GPU (#183); None for one that doesn't."""
         if not request.gpus:
             return None
-        runs, _ = self._earlier(cwd, argv, session, lambda j: j.peak_vram)
+        runs, _ = self._earlier(cwd, argv, session, _held_vram)
         most = max((j.peak_vram for j in runs), default=0)
         return min(most, max((g.vram for g in self.capacity.gpus), default=0)) or None
 
@@ -1213,10 +1232,10 @@ class Daemon:
 
     def _tried_less(self, job: Job) -> bool:
         """Whether a run of the job's command or script that asked for less RAM failed on its own within
-        SHOWS_RAM_AFTER of starting, in the last TRIED_LESS_AGE (#420). A script may refuse to start under some
+        SHOWS_AFTER of starting, in the last TRIED_LESS_AGE (#420). A script may refuse to start under some
         --mem, by a check of its own, whatever its runs peaked at: advice to ask for less would fail it too."""
         return self.store.tried_less(job.cwd, job.argv, job.session, job.request.mem, self.clock() - TRIED_LESS_AGE,
-                                     SHOWS_RAM_AFTER)  # fmt: skip
+                                     SHOWS_AFTER)  # fmt: skip
 
     def _earlier(self, cwd: str, argv: list[str], session: str, keep, limit: int = 6) -> tuple[list[Job], str]:
         """Earlier runs to size a job from, newest first, and what they match: runs of the same command
@@ -1995,7 +2014,8 @@ class Daemon:
             # What dibs plans it at, from the runs it plans from: the command's own before the script's (#405).
             planned = job.history_vram or 0
             # A run that showed no GPU use says the script needs none only when it finished (#406).
-            used = newest(lambda r: r.request.gpus and r.peak_vram is not None and (r.peak_vram or r.state == State.DONE))
+            used = newest(lambda r: r.request.gpus and r.peak_vram is not None and _shows_vram(r)
+                          and (r.peak_vram or r.state == State.DONE))  # fmt: skip
             vram = [r.peak_vram for r in used]
             if len(vram) >= ADVISE_RUNS and max(vram) < req.vram / 4:
                 of = name + (_elsewhere([r.id for r in used]) if elsewhere else "")  # runs to name: here only (#396)
@@ -2023,7 +2043,7 @@ class Daemon:
                                      f"{format_duration(f.ended - f.started - (f.asleep or 0.0))}.")  # fmt: skip
                         said.append(("vram_high", line))
             if planned > req.vram:
-                plan_runs, match = self._earlier(job.cwd, job.argv, job.session, lambda j: j.peak_vram)
+                plan_runs, match = self._earlier(job.cwd, job.argv, job.session, _held_vram)
                 if match == "session":
                     # The run it's planned from, named: it may be other code that shares the file's name, and asking
                     # for more would only raise the plan further (#389).
@@ -2851,7 +2871,7 @@ class Daemon:
                 ask = vram_to_ask(max(used, job.peak_vram or 0), total, early=early)
                 job.retry_vram = total if ask == "all" else parse_size(ask)
                 job.stop_reason = (
-                    f"stopped: used {format_size_against(used, reserved)} VRAM on GPU {gpu}, "
+                    f"{VRAM_STOP}{format_size_against(used, reserved)} VRAM on GPU {gpu}, "
                     f"reserved {format_size(reserved)}"
                     + (", in its first minute, so it was likely still growing" if early else "")
                 )

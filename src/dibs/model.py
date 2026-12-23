@@ -135,6 +135,7 @@ class RequestError(ValueError):
     """A request dibs refuses, with a message that says why."""
 
 
+SHOWS_AFTER = 60.0  # seconds awake: a run that failed or was canceled sooner doesn't show what its command needs (#280)
 DEFAULT_PRIORITY = 5
 # How much of its estimate a job counts as in line, by priority, as an exact fraction.
 PRIORITY_SHARE = {1: (4, 1), 2: (3, 1), 3: (2, 1), 4: (3, 2), 5: (1, 1),
