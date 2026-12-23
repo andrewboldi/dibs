@@ -143,6 +143,9 @@ PLACE_WAIT = 1800.0  # seconds: a job's notice its own folder hasn't picked up t
 # is told then, while other jobs wait for GPU memory, and at most once every IDLE_TELL_EVERY (#186).
 IDLE_UTIL, IDLE_EVERY, IDLE_TELL_EVERY, IDLE_SHARE = 5.0, 30.0, 3600.0, 0.1
 IDLE_AFTER = GPU_IDLE_AFTER
+# A running job that has held under UNUSED_SHARE of what it asked for, UNUSED_AFTER into its run, while a job
+# waits for what it leaves unused, has its session told (#361); checked every UNUSED_EVERY.
+UNUSED_AFTER, UNUSED_SHARE, UNUSED_EVERY = 300.0, 0.5, 30.0
 WAKE_LOST_AFTER = 60.0  # seconds idle after a wake before a job computing when the machine slept is taken as lost (#292)
 ADVISE_EVERY = 3600.0  # seconds: each kind of advice, at most this often per session and script (#169)
 SHORTAGE_LOG_EVERY = 60.0  # seconds: while short of memory, what the relief did, logged this often (#191)
@@ -279,6 +282,22 @@ def _shows_ram(job: Job) -> bool:
         return False
     killed = job.state == State.FAILED and (job.reason or "").startswith("killed: went over its")
     return job.state == State.DONE or _awake(job) >= SHOWS_AFTER or killed
+
+
+def _job_list(ids: Sequence[int]) -> str:
+    """"job 5", "jobs 4 and 5", "jobs 3, 5-7 and 9": the jobs a notice speaks of, runs of numbers as ranges, and
+    six of those at most."""
+    runs: list[list[int]] = []
+    for i in sorted(ids):
+        if runs and i == runs[-1][-1] + 1:
+            runs[-1].append(i)
+        else:
+            runs.append([i])
+    parts = [p for r in runs for p in ([f"{r[0]}-{r[-1]}"] if len(r) > 2 else map(str, r))]
+    if len(parts) > 6:
+        parts = parts[:6] + [f"{len(ids) - sum(len(r) for r in runs[:6])} more"]
+    listed = f"{', '.join(parts[:-1])} and {parts[-1]}" if len(parts) > 1 else parts[0]
+    return f"job{'s' if len(ids) > 1 else ''} {listed}"
 
 
 def _holding(job: Job, mem: int | None = None, vram: int | None = None, igpu: bool = False) -> Request:
@@ -449,6 +468,7 @@ class Daemon:
         self.pressure = pressure
         self._pressured_since: float | None = None  # when memory pressure rose above EVICT_PRESSURE
         self._idle_at = -math.inf  # when idle GPU holds were last checked (#180)
+        self._unused_at = -math.inf  # when asks held far under were last looked for (#361)
         self._idle_slept: float | None = None  # the machine's time asleep at that check
         self._woke: tuple[float, float] | None = None  # the last check before a sleep and the first after it (#292)
         self._gpu_busy_at: dict[int, float] = {}  # job id -> the last check that saw it use its GPU
@@ -1534,6 +1554,7 @@ class Daemon:
         self._grow(now)  # after starting what can start: growth takes only RAM left unreserved
         self._tell_grown(now)
         self._tell_overrun(now)
+        self._tell_unused(now)
         for watch in (self._watch_outside_cpu, self._watch_load, self._watch_heat, self._watch_panes, self._watch_disk):  # only shown, after scheduling
             try:
                 watch(now)
@@ -1962,6 +1983,55 @@ class Daemon:
                 message += ": estimate closer next time, so dibs can plan around it."
             self._event("advice", {"session": job.session, "job": job.id, "message": message}, now)
         self.store.update_jobs(reached)  # one commit, however many were told on this tick (#318)
+
+    def _tell_unused(self, now: float) -> None:
+        """Tell a running job's session, once for GPU memory and once for RAM, when the job holds far less than it
+        asked for and another job waits for what it leaves unused (#361): a job that asked for all 8G of the GPU
+        held 2.5G, and a 1G job waited an hour behind it. Nothing is stopped or resized."""
+        if now - self._unused_at < UNUSED_EVERY:
+            return
+        self._unused_at = now
+        current, running, queued = self._plan(now)
+        waiting = [(j, p) for j in queued if (p := current.predictions.get(j.id)) and p.lacks]
+        if not waiting:
+            return
+        for job in running:
+            if job.started is None or now - job.started - self._asleep(job) < UNUSED_AFTER:
+                continue
+            if job.request.exclusive or job.stop_requested or job.cancel_requested:
+                continue
+            counted, asked = current.counted[job.id], job.request
+            if not job.unused_vram_told and asked.gpus and job.peak_vram is not None and job.peak_vram < asked.vram * UNUSED_SHARE:
+                # What the plan would have free on its GPUs, were this job counted at what it has held.
+                freed = max(0, min(counted.vram, asked.vram) - job.peak_vram)
+                after = {g: free + (freed if g in job.gpu_ids else 0) for g, free in current.free_vram.items()}
+                fits = [w.id for w, p in waiting if freed and {"VRAM", "GPUs"} & set(p.lacks)
+                        and sum(free >= current.need_vram[w.id][g] for g, free in after.items()) >= w.request.gpus]  # fmt: skip
+                if fits:
+                    job.unused_vram_told = True
+                    self._say_unused(job, fits, "GPU memory", asked.vram, job.peak_vram, "vram", suggest_size(job.peak_vram),
+                                     "A job that needs the GPU to itself, such as a timing run, can keep its ask.", now)  # fmt: skip
+            # What it holds in swap counts, as its --mem holds that too (#257).
+            held = None if job.peak_mem is None else job.peak_mem + (job.peak_swap or 0)
+            if not job.unused_ram_told and held is not None and held < asked.mem * UNUSED_SHARE:
+                freed = max(0, min(counted.mem, asked.mem) - held)
+                fits = [w.id for w, p in waiting
+                        if freed and "RAM" in p.lacks and current.free_mem + freed >= w.request.mem]  # fmt: skip
+                if fits:
+                    job.unused_ram_told = True
+                    self._say_unused(job, fits, "RAM", asked.mem, held, "mem", suggest_mem(held),
+                                     "A job that needs more later in its run can keep its ask.", now)  # fmt: skip
+
+    def _say_unused(self, job: Job, waiting: list[int], what: str, asked: int, held: int, flag: str, ask: int,
+                    keep: str, now: float) -> None:  # fmt: skip
+        self.store.update_job(job)
+        if ask >= asked:  # rounded up, it's what the job asked: nothing to suggest
+            return
+        message = (f"Job {job.id} ({job.title or job.name}) asked for {format_size(asked)} of {what} and has held at most "
+                   f"{format_size_against(held, asked)} of it, while {_job_list(waiting)} "
+                   f"{'waits' if len(waiting) == 1 else 'wait'} for {what} that the rest would cover: --{flag} "
+                   f"{format_size(ask)} would size its next run. {keep}")  # fmt: skip
+        self._event("advice", {"session": job.session, "job": job.id, "message": message}, now)
 
     def _spare(self, running: list[Job], launch: bool = False) -> tuple[int, int]:
         """RAM the machine really has free beyond what dibs planned, and what must stay free: available

@@ -120,6 +120,9 @@ class Job:
     overrun_told: bool = False  # its session was told it ran past its estimate and a little (#336, #386)
     peak_swap: int | None = None  # the most it held in swap, spilled past its RAM limit or moved there (#257)
     swap_stopped: bool = False  # dibs stopped it for thrashing at its limit, or for the swap it held (#257)
+    # It held far less than it asked for while another job waited for the rest, and its session was told (#361).
+    unused_vram_told: bool = False
+    unused_ram_told: bool = False
     title: str | None = None  # what it does, in plain words, for the person watching dibs top (#259)
     peak_escaped: int | None = None  # the most programs it started held after leaving its scope, as snap apps do (#265)
     escaped_told: bool = False  # its session was told its --mem doesn't hold those programs (#265)
