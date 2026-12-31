@@ -87,11 +87,27 @@ _SHELL_HOSTS = re.compile(
 def _launched_from_desktop(pid: int) -> bool:
     """Whether the process runs in the scope a desktop launcher gives an app (app-gnome-<app>-<n>.scope,
     app-<app>@<n>.service), for an app that doesn't host shells. The cgroup, unlike the parent
-    processes, survives nohup and setsid, so an agent's detached process is still its terminal's (#92)."""
+    processes, survives nohup and setsid, so an agent's detached process is still its terminal's (#92).
+    snapd gives a snap app a scope of its own (snap.<snap>.<app>-<uuid>.scope) wherever it starts: it
+    was launched from the desktop when nothing it runs under has a terminal (#434)."""
     leaf = (procs.cgroup(pid) or "").rstrip("/").rsplit("/", 1)[-1]
+    if leaf.startswith("snap.") and leaf.endswith(".scope"):
+        return not _SHELL_HOSTS.search(leaf) and not _under_a_terminal(pid)
     if not leaf.startswith("app-") or not leaf.endswith((".scope", ".service")):
         return False
     return not _SHELL_HOSTS.search(leaf)
+
+
+def _under_a_terminal(pid: int) -> bool:
+    """Whether the process, or a program it runs under, has a controlling terminal."""
+    for _ in range(64):
+        if procs.tty(pid):
+            return True
+        up = procs.parent(pid) or 0
+        if up <= 1 or up == pid:
+            return False
+        pid = up
+    return False
 
 
 def classify(
