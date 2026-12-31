@@ -212,6 +212,36 @@ def test_programs_launched_from_the_desktop_are_left_alone(world, spawned, monke
         assert not procs.alive(p.pid)
 
 
+SNAP_BROWSER = "snap.chromium.chromium-fabc9c4b-f269-46d6-95e4-395cf01b9e00.scope"
+
+
+@pytest.mark.parametrize(
+    "scope,terminal,left_alone",
+    [
+        # Issue #434: the guard stopped the GPU process of a browser installed as a snap, launched from the desktop
+        (SNAP_BROWSER, None, True),
+        # snapd gives a snap app a scope of its own wherever it starts: one started from a terminal is still policed
+        (SNAP_BROWSER, "itself", False),
+        (SNAP_BROWSER, "parent", False),  # detached from its terminal, but under a program that has one
+        ("snap.code.code-1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d.scope", None, False),  # an editor's built-in terminal
+    ],
+)
+def test_snap_apps_launched_from_the_desktop_are_left_alone(world, spawned, monkeypatch, scope, terminal, left_alone):
+    d, backend = world()
+    p = spawned(["sleep", "60"])
+    real_cgroup = procs.cgroup
+    monkeypatch.setattr(procs, "cgroup", lambda pid: APP_SLICE + scope if pid == p.pid else real_cgroup(pid))
+    on_terminal = {"itself": p.pid, "parent": os.getpid()}.get(terminal)  # the test runs under pytest
+    monkeypatch.setattr(procs, "tty", lambda pid: 34816 if pid == on_terminal else 0)
+    backend.procs = [GpuProcess(p.pid, 0, 10 * 1024 * 1024)]
+    d.tick()
+    if left_alone:
+        assert procs.alive(p.pid) and outside(d) == {p.pid: "launched from the desktop"}
+    else:
+        p.wait(timeout=10)
+        assert not procs.alive(p.pid)
+
+
 def test_preexisting_left_alone(make_daemon, spawned):
     p = spawned(["sleep", "60"])  # already running when dibs starts
     time.sleep(0.05)
